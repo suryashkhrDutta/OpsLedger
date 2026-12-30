@@ -1,0 +1,62 @@
+from datetime import date, datetime
+from decimal import Decimal
+
+from sqlalchemy import Date, DateTime, ForeignKey, Numeric, String, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.database import Base
+
+
+class Account(Base):
+    __tablename__ = "accounts"
+
+    account_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    tier: Mapped[str] = mapped_column(String(20), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    orders: Mapped[list["Order"]] = relationship(back_populates="account")
+
+
+class Order(Base):
+    __tablename__ = "orders"
+
+    order_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    account_id: Mapped[str] = mapped_column(ForeignKey("accounts.account_id"), nullable=False, index=True)
+    order_date: Mapped[date] = mapped_column(Date, nullable=False)
+    order_status: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    total_amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False, default="USD")
+    product_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    product_sku: Mapped[str] = mapped_column(String(40), nullable=False)
+    quantity: Mapped[int] = mapped_column(nullable=False, default=1)
+    account: Mapped[Account] = relationship(back_populates="orders")
+    shipments: Mapped[list["Shipment"]] = relationship(back_populates="order", cascade="all, delete-orphan")
+    refunds: Mapped[list["Refund"]] = relationship(back_populates="order", cascade="all, delete-orphan")
+
+
+class Shipment(Base):
+    __tablename__ = "shipments"
+
+    shipment_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    order_id: Mapped[str] = mapped_column(ForeignKey("orders.order_id"), nullable=False, unique=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    carrier: Mapped[str] = mapped_column(String(60), nullable=False)
+    tracking_number: Mapped[str] = mapped_column(String(80), nullable=False, unique=True)
+    shipped_at: Mapped[datetime | None] = mapped_column(DateTime)
+    estimated_delivery: Mapped[date | None] = mapped_column(Date)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime)
+    order: Mapped[Order] = relationship(back_populates="shipments")
+
+
+class Refund(Base):
+    __tablename__ = "refunds"
+    __table_args__ = (UniqueConstraint("idempotency_key", name="uq_refunds_idempotency_key"),)
+
+    refund_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    order_id: Mapped[str] = mapped_column(ForeignKey("orders.order_id"), nullable=False, index=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    order: Mapped[Order] = relationship(back_populates="refunds")
