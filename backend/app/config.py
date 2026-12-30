@@ -8,8 +8,17 @@ class Settings(BaseSettings):
     frontend_origin: str = "http://localhost:5173"
     groq_api_key: str = ""
     groq_model: str = "llama-3.3-70b-versatile"
+    chat_max_message_chars: int = 4000
+    chat_history_messages: int = 20
+    chat_session_ttl_seconds: int = 3600
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 
 settings = Settings()
+
+
+def groq_configuration_status(config: Settings = settings) -> dict[str, str | bool]:
+    """Safe readiness summary; deliberately excludes credential material."""
+    return {"configured": bool(config.groq_api_key), "model": config.groq_model.strip(),
+            "valid": bool(config.groq_api_key and config.groq_model.strip())}
