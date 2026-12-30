@@ -1,6 +1,6 @@
 # OpsLedger
 
-Foundation for an e-commerce operations support application. This phase includes a FastAPI and SQLAlchemy backend, SQLite data model and deterministic sample data, and a small React dashboard. AI support and policy retrieval are not included.
+Foundation for an e-commerce operations support application. The project includes a FastAPI and SQLAlchemy backend, SQLite data model and deterministic sample data, a small React dashboard, and a keyword-based policy knowledge base with citations and deterministic conflict resolution. It does not execute refunds or other external actions.
 
 ## Prerequisites
 
@@ -39,3 +39,15 @@ npm run build
 ```
 
 API endpoints: `GET /health`, `GET /api/orders`, and `GET /api/refunds`.
+
+Policy questions can be submitted with `POST /api/policies/answer` using JSON such as:
+
+```json
+{
+  "question": "What is the card refund posting estimate?",
+  "as_of": "2026-04-01",
+  "context": {}
+}
+```
+
+The response includes an answer, citation strings, and the retrieved evidence sections. Unsupported questions abstain and recommend escalation. Policy documents are in `backend/app/knowledge_base/`.
