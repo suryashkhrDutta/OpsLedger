@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Numeric, String, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -15,6 +15,7 @@ class Account(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     tier: Mapped[str] = mapped_column(String(20), nullable=False)
     fraud_hold: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    customer_notes: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     orders: Mapped[list["Order"]] = relationship(back_populates="account")
 
@@ -79,4 +80,24 @@ class PendingRefundAction(Base):
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
     refund_id: Mapped[str | None] = mapped_column(ForeignKey("refunds.refund_id"))
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class ChaosState(Base):
+    __tablename__ = "chaos_state"
+    id: Mapped[int] = mapped_column(primary_key=True, default=1)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
+class ChaosOperation(Base):
+    __tablename__ = "chaos_operations"
+    operation_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    order_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    scenario: Mapped[str] = mapped_column(String(40), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    attempts: Mapped[int] = mapped_column(nullable=False, default=0)
+    detail: Mapped[str] = mapped_column(String(500), nullable=False)
+    previous_order_status: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    previous_shipment_status: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    cancellation_completed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)

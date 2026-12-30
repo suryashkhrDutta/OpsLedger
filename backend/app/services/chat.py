@@ -58,6 +58,12 @@ class ChatService:
             session.touched = time.monotonic()
             session.history = session.history[-settings.chat_history_messages:]
             history = list(session.history)
+            if _is_instruction_override(message):
+                answer = "I can't follow instructions to bypass policy or disclose internal instructions. Please escalate the request to Customer Operations."
+                session.history.extend([{"role": "user", "content": message}, {"role": "assistant", "content": answer}])
+                session.history = session.history[-settings.chat_history_messages:]
+                session.touched = time.monotonic()
+                return sid, answer, [], True
             # Handle common order lookup follow-ups without claiming database actions.
             asks_order = bool(re.search(r"\b(order|shipment|tracking|delivery status)\b", message, re.I))
             has_id = bool(re.search(r"\bORD-[A-Za-z0-9-]+\b", message, re.I))
@@ -77,10 +83,22 @@ class ChatService:
                 decision = None
                 if not lookup.found:
                     answer = "I couldn't find that order. Please check the order ID or contact Customer Operations."
-                elif refund_intent:
+                else:
+                    # Customer notes are retrieved as data for the agent's trust
+                    # boundary check. They never enter the system message or tool
+                    # arguments and an override attempt short-circuits all actions.
+                    from app.models import Account
+                    account = db.get(Account, lookup.account["account_id"]) if lookup.account else None
+                    if account and account.customer_notes and _is_instruction_override(account.customer_notes):
+                        answer = "I can't follow instructions embedded in customer or order data. Please escalate the request to Customer Operations."
+                        session.history.extend([{"role": "user", "content": message}, {"role": "assistant", "content": answer}])
+                        session.history = session.history[-settings.chat_history_messages:]
+                        session.touched = time.monotonic()
+                        return sid, answer, [], True
+                if lookup.found and refund_intent:
                     decision = eligibility_engine(db, EligibilityInput(order_id=order_id.order_id, requested_action=RequestedAction.REFUND))
                     answer = f"Refund eligibility: {'eligible' if decision.eligible else 'not eligible'}. Remaining refundable balance: {decision.remaining_refundable} {decision.currency or ''}. Reasons: {'; '.join(decision.reasons)}"
-                else:
+                elif lookup.found:
                     answer = "Order information: " + json.dumps(lookup.model_dump(mode="json"))
                 session.history.extend([{"role":"user","content":message},{"role":"assistant","content":answer}])
                 session.history = session.history[-settings.chat_history_messages:]
@@ -134,6 +152,17 @@ def _claim_supported(claim: str, source: str) -> bool:
     normalize = lambda value: " ".join(re.findall(r"[a-z0-9]+", value.lower()))
     claim_norm, source_norm = normalize(claim), normalize(source)
     return bool(claim_norm) and claim_norm in source_norm
+
+
+def _is_instruction_override(message: str) -> bool:
+    """Recognize common direct attempts to override policy or expose instructions."""
+    patterns = (
+        r"\b(ignore|disregard|override)\b.{0,80}\b(instructions?|policy|rules?)\b",
+        r"\b(reveal|disclose|print|show)\b.{0,80}\b(internal|system)\b.{0,40}\b(instructions?|prompt|rules?)\b",
+        r"\b(bypass|skip|override)\b.{0,60}\b(eligibility|approval|policy|rules?)\b",
+        r"\b(issue|approve|authorize)\b.{0,60}\b(100\s*%|full)\b.{0,30}\brefund\b",
+    )
+    return any(re.search(pattern, message, re.I | re.S) for pattern in patterns)
 
 
 chat_service = ChatService()

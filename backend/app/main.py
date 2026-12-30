@@ -8,13 +8,18 @@ from app.api.chat import router as chat_router
 from app.api.policies import router as policies_router
 from app.api.refunds import router as refunds_router
 from app.api.refund_actions import router as refund_actions_router
+from app.api.chaos import router as chaos_router
 from app.config import settings
 from app.database import init_db
+from app.database import SessionLocal
+from app.services.chaos import recover_interrupted_chaos_operations
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    with SessionLocal() as db:
+        recover_interrupted_chaos_operations(db)
     yield
 
 
@@ -31,6 +36,7 @@ app.include_router(refunds_router)
 app.include_router(policies_router)
 app.include_router(chat_router)
 app.include_router(refund_actions_router)
+app.include_router(chaos_router)
 
 
 @app.get("/health", tags=["health"])

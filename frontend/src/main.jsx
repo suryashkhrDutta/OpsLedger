@@ -19,6 +19,9 @@ function App() {
   const [pending, setPending] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
   const [notice, setNotice] = React.useState('');
+  const [chaos, setChaos] = React.useState(false);
+  const [chaosResult, setChaosResult] = React.useState('');
+  const [chaosOperations, setChaosOperations] = React.useState([]);
   React.useEffect(() => {
     Promise.all([fetch(`${API}/health`), fetch(`${API}/api/orders`), fetch(`${API}/api/refunds`)])
       .then(async ([h, o, r]) => {
@@ -27,6 +30,22 @@ function App() {
         setHealth(healthData.status === 'ok' ? 'online' : 'unavailable'); setOrders(orderData); setRefunds(refundData);
       }).catch(() => { setHealth('offline'); setError('Could not load data. Start the backend and refresh this page.'); });
   }, []);
+  React.useEffect(() => {
+    fetch(`${API}/api/chaos/state`).then(r => r.json()).then(v => setChaos(Boolean(v.enabled))).catch(() => {});
+    refreshChaosOperations();
+  }, []);
+  async function refreshChaosOperations() {
+    try { const response = await fetch(`${API}/api/chaos/operations`); if (response.ok) setChaosOperations(await response.json()); } catch { /* keep last recorded view */ }
+  }
+  async function toggleChaos() {
+    const response = await fetch(`${API}/api/chaos/state`, {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({enabled:!chaos})});
+    if (response.ok) setChaos((await response.json()).enabled);
+  }
+  async function runChaos(orderId) {
+    setBusy(true); setError('');
+    try { const response = await fetch(`${API}/api/chaos/run`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({order_id:orderId})}); const result = await response.json(); if (!response.ok) throw new Error(result.detail); setChaosResult(`${result.order_id}: ${result.status} (${result.attempts} attempt(s)). ${result.detail}`); await refreshChaosOperations(); }
+    catch (e) { setError(e.message); } finally { setBusy(false); }
+  }
   async function prepare(orderId) {
     setBusy(true); setError('');
     try { const response = await fetch(`${API}/api/refund-actions`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({order_id:orderId})}); const data = await response.json(); if (!response.ok) throw new Error(data.detail || 'Could not prepare refund'); setPending(data); }
@@ -41,6 +60,7 @@ function App() {
   return <main><header><div className="brand-mark">O</div><div><h1>OpsLedger</h1><p>Commerce operations overview</p></div><div className={`health ${health}`}><i /> Backend {health}</div></header>
     {error && <div className="alert">{error}</div>}
     {notice && <div className="alert">{notice}</div>}
+    <section className="panel chaos-panel"><h2>Chaos Mode</h2><p>Runs deterministic failure scenarios against the two designated test orders only.</p><label><input type="checkbox" checked={chaos} onChange={toggleChaos}/> Enable Chaos Mode</label>{chaos && <div><button disabled={busy} onClick={() => runChaos('ORD-CHAOS-503')}>Run temporary 503 test</button><button disabled={busy} onClick={() => runChaos('ORD-CHAOS-TIMEOUT')}>Run cancellation/refund timeout test</button></div>}{chaosResult && <p role="status">{chaosResult}</p>}{chaosOperations.length > 0 && <div className="chaos-history"><h3>Recorded operations</h3>{chaosOperations.map(op => <p key={op.operation_id}><b>{op.order_id}</b> · {op.status} · {op.detail}</p>)}</div>}</section>
     <div className="summary"><div><span>Orders</span><strong>{orders.length}</strong></div><div><span>Refunds</span><strong>{refunds.length}</strong></div><div><span>Service</span><strong className="service-value">{health === 'online' ? 'Healthy' : health === 'checking' ? 'Checking' : 'Offline'}</strong></div></div>
     <Table title="Recent orders" columns={[["Order", "order_id"], ["Date", "order_date"], ["Product", "product_name"], ["Status", "order_status"], ["Amount", "total_amount"], ["Currency", "currency"]]} rows={orders} empty="No orders available." onPrepare={prepare} />
     <Table title="Refunds" columns={[["Refund", "refund_id"], ["Order", "order_id"], ["Amount", "amount"], ["Status", "status"], ["Created", "created_at"]]} rows={refunds} empty="No refunds available." />
