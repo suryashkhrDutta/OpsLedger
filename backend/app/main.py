@@ -7,6 +7,7 @@ from app.api.orders import router as orders_router
 from app.api.chat import router as chat_router
 from app.api.policies import router as policies_router
 from app.api.refunds import router as refunds_router
+from app.api.refund_actions import router as refund_actions_router
 from app.config import settings
 from app.database import init_db
 
@@ -29,6 +30,7 @@ app.include_router(orders_router)
 app.include_router(refunds_router)
 app.include_router(policies_router)
 app.include_router(chat_router)
+app.include_router(refund_actions_router)
 
 
 @app.get("/health", tags=["health"])

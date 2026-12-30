@@ -64,3 +64,19 @@ class Refund(Base):
     idempotency_key: Mapped[str] = mapped_column(String(100), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     order: Mapped[Order] = relationship(back_populates="refunds")
+
+
+class PendingRefundAction(Base):
+    __tablename__ = "pending_refund_actions"
+    __table_args__ = (UniqueConstraint("idempotency_key", name="uq_pending_refund_action_idempotency"),)
+
+    action_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    order_id: Mapped[str] = mapped_column(ForeignKey("orders.order_id"), nullable=False, index=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    reason: Mapped[str] = mapped_column(String(300), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    refund_id: Mapped[str | None] = mapped_column(ForeignKey("refunds.refund_id"))
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)

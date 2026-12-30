@@ -4,10 +4,10 @@ import './style.css';
 
 const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
 
-function Table({ title, columns, rows, empty }) {
+function Table({ title, columns, rows, empty, onPrepare }) {
   return <section className="panel"><div className="panel-heading"><h2>{title}</h2><span>{rows.length} records</span></div>
     {rows.length ? <div className="table-wrap"><table><thead><tr>{columns.map(([label]) => <th key={label}>{label}</th>)}</tr></thead>
-      <tbody>{rows.map((row) => <tr key={row[columns[0][1]]}>{columns.map(([label, key]) => <td key={key}>{row[key] ?? '—'}</td>)}</tr>)}</tbody></table></div>
+      <tbody>{rows.map((row) => <tr key={row[columns[0][1]]}>{columns.map(([label, key]) => <td key={key}>{row[key] ?? '—'}</td>)}{onPrepare && <td><button onClick={() => onPrepare(row.order_id)}>Request refund</button></td>}</tr>)}</tbody></table></div>
       : <p className="empty">{empty}</p>}</section>;
 }
 
@@ -16,6 +16,9 @@ function App() {
   const [orders, setOrders] = React.useState([]);
   const [refunds, setRefunds] = React.useState([]);
   const [error, setError] = React.useState('');
+  const [pending, setPending] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const [notice, setNotice] = React.useState('');
   React.useEffect(() => {
     Promise.all([fetch(`${API}/health`), fetch(`${API}/api/orders`), fetch(`${API}/api/refunds`)])
       .then(async ([h, o, r]) => {
@@ -24,11 +27,24 @@ function App() {
         setHealth(healthData.status === 'ok' ? 'online' : 'unavailable'); setOrders(orderData); setRefunds(refundData);
       }).catch(() => { setHealth('offline'); setError('Could not load data. Start the backend and refresh this page.'); });
   }, []);
+  async function prepare(orderId) {
+    setBusy(true); setError('');
+    try { const response = await fetch(`${API}/api/refund-actions`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({order_id:orderId})}); const data = await response.json(); if (!response.ok) throw new Error(data.detail || 'Could not prepare refund'); setPending(data); }
+    catch (e) { setError(e.message); } finally { setBusy(false); }
+  }
+  async function decide(action) {
+    if (!pending) return;
+    setBusy(true); setError('');
+    try { const response = await fetch(`${API}/api/refund-actions/${pending.action_id}/${action}`, {method:'POST'}); const data = await response.json(); if (!response.ok) throw new Error(data.detail || 'Action failed'); setNotice(action === 'confirm' ? 'Refund recorded.' : 'Refund request cancelled.'); setPending(null); if (action === 'confirm') { const [rr, ro] = await Promise.all([fetch(`${API}/api/refunds`), fetch(`${API}/api/orders`)]); if (rr.ok) setRefunds(await rr.json()); if (ro.ok) setOrders(await ro.json()); } }
+    catch (e) { setError(e.message); } finally { setBusy(false); }
+  }
   return <main><header><div className="brand-mark">O</div><div><h1>OpsLedger</h1><p>Commerce operations overview</p></div><div className={`health ${health}`}><i /> Backend {health}</div></header>
     {error && <div className="alert">{error}</div>}
+    {notice && <div className="alert">{notice}</div>}
     <div className="summary"><div><span>Orders</span><strong>{orders.length}</strong></div><div><span>Refunds</span><strong>{refunds.length}</strong></div><div><span>Service</span><strong className="service-value">{health === 'online' ? 'Healthy' : health === 'checking' ? 'Checking' : 'Offline'}</strong></div></div>
-    <Table title="Recent orders" columns={[["Order", "order_id"], ["Date", "order_date"], ["Product", "product_name"], ["Status", "order_status"], ["Amount", "total_amount"], ["Currency", "currency"]]} rows={orders} empty="No orders available." />
+    <Table title="Recent orders" columns={[["Order", "order_id"], ["Date", "order_date"], ["Product", "product_name"], ["Status", "order_status"], ["Amount", "total_amount"], ["Currency", "currency"]]} rows={orders} empty="No orders available." onPrepare={prepare} />
     <Table title="Refunds" columns={[["Refund", "refund_id"], ["Order", "order_id"], ["Amount", "amount"], ["Status", "status"], ["Created", "created_at"]]} rows={refunds} empty="No refunds available." />
+    {pending && <div className="modal-backdrop"><section className="approval-modal" role="dialog" aria-modal="true" aria-labelledby="approval-title"><h2 id="approval-title">Confirm refund</h2><p><b>Order:</b> {pending.order_id}</p><p><b>Amount:</b> {pending.amount} {pending.currency}</p><p><b>Reason:</b> {pending.reason}</p><p><b>Expires:</b> {pending.expires_at}</p><div><button disabled={busy} onClick={() => decide('confirm')}>Confirm</button><button disabled={busy} className="secondary" onClick={() => decide('cancel')}>Cancel</button></div></section></div>}
   </main>;
 }
 
