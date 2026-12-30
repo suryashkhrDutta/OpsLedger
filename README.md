@@ -53,3 +53,5 @@ Policy questions can be submitted with `POST /api/policies/answer` using JSON su
 The response includes an answer, citation strings, and the retrieved evidence sections. Unsupported questions abstain and recommend escalation. Policy documents are in `backend/app/knowledge_base/`.
 
 Chat is available at `POST /api/chat` with `{ "message": "...", "session_id": null }`. Configure `GROQ_API_KEY` and `GROQ_MODEL` in `backend/.env` from the placeholders in `.env.example`. Chat sessions are held in memory for prototype use; they expire after `CHAT_SESSION_TTL_SECONDS` and are lost on process restart. History is capped by `CHAT_HISTORY_MESSAGES`, and message length by `CHAT_MAX_MESSAGE_CHARS`. The chat layer validates evidence references and renders citations, but reference validation does not prove the model's wording is semantically true.
+
+Phase 5 integration boundary: the agent may request backend eligibility evaluation, and trusted application code may prepare a pending refund action. Phase 5 will obtain user authorization; only after authorization may trusted backend application code call `refund_executor`. The LLM must never call the executor directly.

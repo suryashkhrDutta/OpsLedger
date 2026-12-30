@@ -29,3 +29,13 @@ def client(tmp_path):
 
 def seed_test_db(engine):
     seed(sessionmaker(bind=engine, autoflush=False, autocommit=False), target_engine=engine)
+
+
+@pytest.fixture
+def db(client):
+    from sqlalchemy.orm import Session
+    session = Session(client[1])
+    try:
+        yield session
+    finally:
+        session.close()

@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import Date, DateTime, ForeignKey, Numeric, String, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Numeric, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -14,6 +14,7 @@ class Account(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     tier: Mapped[str] = mapped_column(String(20), nullable=False)
+    fraud_hold: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     orders: Mapped[list["Order"]] = relationship(back_populates="account")
 
@@ -46,6 +47,9 @@ class Shipment(Base):
     shipped_at: Mapped[datetime | None] = mapped_column(DateTime)
     estimated_delivery: Mapped[date | None] = mapped_column(Date)
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime)
+    return_requested_at: Mapped[datetime | None] = mapped_column(DateTime)
+    return_delivered_at: Mapped[datetime | None] = mapped_column(DateTime)
+    return_inspection_status: Mapped[str | None] = mapped_column(String(16), nullable=True, default="pending")
     order: Mapped[Order] = relationship(back_populates="shipments")
 
 

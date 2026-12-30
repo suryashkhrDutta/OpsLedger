@@ -48,7 +48,10 @@ def seed(session_factory=SessionLocal, target_engine=None):
                             carrier=["Northstar Parcel", "RapidShip", "ParcelWorks"][(index - 1) % 3],
                             tracking_number=f"OL{index:010d}", shipped_at=datetime.combine(shipped, datetime.min.time()),
                             estimated_delivery=shipped + timedelta(days=3),
-                            delivered_at=datetime.combine(shipped + timedelta(days=2), datetime.min.time()) if shipment_status == "delivered" else None))
+                            delivered_at=datetime.combine(shipped + timedelta(days=2), datetime.min.time()) if shipment_status == "delivered" else None,
+                            return_requested_at=datetime.combine(shipped + timedelta(days=5), datetime.min.time()) if index in (9, 14) else None,
+                            return_delivered_at=datetime.combine(shipped + timedelta(days=9), datetime.min.time()) if index in (9, 14) else None,
+                            return_inspection_status="passed" if index == 9 else "failed" if index == 14 else "pending"))
             if index in (3, 8, 14, 19, 25, 29):
                 db.add(Refund(refund_id=f"RFD-{index:05d}", order_id=oid, amount=price,
                               status="completed" if index % 2 else "pending", idempotency_key=f"seed-refund-order-{oid}",
