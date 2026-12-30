@@ -6,6 +6,7 @@ class Settings(BaseSettings):
     api_host: str = "127.0.0.1"
     api_port: int = 8000
     frontend_origin: str = "http://localhost:5173"
+    cors_allowed_origins: str = ""
     groq_api_key: str = ""
     groq_model: str = "llama-3.3-70b-versatile"
     chat_max_message_chars: int = 4000
@@ -13,6 +14,17 @@ class Settings(BaseSettings):
     chat_session_ttl_seconds: int = 3600
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    @property
+    def allowed_origins(self) -> list[str]:
+        configured = [origin.strip().rstrip("/") for origin in self.cors_allowed_origins.split(",") if origin.strip()]
+        if configured:
+            return list(dict.fromkeys(configured))
+        fallback = self.frontend_origin.strip().rstrip("/")
+        origins = [fallback] if fallback else []
+        if fallback == "http://localhost:5173":
+            origins.append("http://127.0.0.1:5173")
+        return list(dict.fromkeys(origins))
 
 
 settings = Settings()

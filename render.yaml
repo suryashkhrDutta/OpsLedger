@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: opsledger-api
+    runtime: python
+    plan: starter
+    rootDir: backend
+    buildCommand: pip install uv && uv sync --locked --no-dev
+    startCommand: uv run uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    disk:
+      name: opsledger-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: DATABASE_URL
+        value: sqlite:////var/data/opsledger.db
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: llama-3.3-70b-versatile
+      - key: CHAT_MAX_MESSAGE_CHARS
+        value: "4000"
+      - key: CHAT_HISTORY_MESSAGES
+        value: "20"
+      - key: CHAT_SESSION_TTL_SECONDS
+        value: "3600"

@@ -234,6 +234,8 @@ def answer_policy_question(
     limit: int = 8,
     directory: Path = KNOWLEDGE_BASE_DIR,
 ) -> PolicyAnswer:
+    if _is_general_refund_policy_question(question):
+        return _answer_general_refund_policy(as_of=as_of, directory=directory)
     retrieved = retrieve_sections(question, limit=limit, directory=directory)
     # Request context is intentionally untrusted. Only facts supplied by an
     # internal caller can activate policy exceptions.
@@ -265,3 +267,45 @@ def answer_policy_question(
     answer = "\n".join(f"{sentence} {citation_for(section)}" for sentence, section in statements)
     used_sections = tuple(dict.fromkeys(section for _, section in statements))
     return PolicyAnswer(answer=answer, abstained=False, citations=citations, sections=used_sections)
+
+
+def _is_general_refund_policy_question(question: str) -> bool:
+    words = {word.lower() for word in _TOKEN.findall(question)}
+    if not words.intersection({"refund", "refunds"}):
+        return False
+    if re.search(r"\bORD-[A-Za-z0-9-]+\b|\b(my|this|that)\s+order\b", question, re.I):
+        return False
+    if re.search(r"\b(percentage|percent|amount|guaranteed|exactly|how much)\b", question, re.I):
+        return False
+    return bool(words.intersection({"policy", "policies", "rules", "requirements", "eligibility", "criteria"}))
+
+
+def _answer_general_refund_policy(*, as_of: date | None, directory: Path) -> PolicyAnswer:
+    """Render the general rule and explicitly conditional exception from source sections."""
+    today = as_of or date.today()
+    by_rule = {section.rule_id: section for section in load_policy_sections(directory) if section.rule_id}
+    general = by_rule.get("refund_standard")
+    return_window = by_rule.get("standard_return_window")
+    enterprise = by_rule.get("enterprise_refund_exception")
+    required = [general, return_window, enterprise]
+    if any(section is None or (section.effective_date and section.effective_date > today) for section in required):
+        return PolicyAnswer(
+            answer="I don't know based on the available policy documents. Please escalate this question to Customer Operations for review.",
+            abstained=True, citations=(), sections=(),
+        )
+
+    sources = [general, return_window, enterprise]
+    statements: list[tuple[str, PolicySection]] = []
+    # Cite source sentences verbatim so this overview cannot add policy numbers or requirements.
+    for section in (general, return_window):
+        statements.extend((sentence, section) for sentence in _sentences(section))
+    statements.extend((sentence, enterprise) for sentence in _sentences(enterprise))
+    citations = tuple(dict.fromkeys(citation_for(section) for _, section in statements))
+    rendered = []
+    for sentence, section in statements:
+        prefix = "Conditional exception: " if section is enterprise else ""
+        rendered.append(f"{prefix}{sentence} {citation_for(section)}")
+    return PolicyAnswer(
+        answer="\n".join(rendered), abstained=False, citations=citations,
+        sections=tuple(sources),
+    )

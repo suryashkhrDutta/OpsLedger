@@ -30,9 +30,13 @@ def order_lookup(db: Session, request: OrderId) -> OrderLookupResult:
         order={"order_id": order.order_id, "order_date": order.order_date, "order_status": order.order_status,
                "total_amount": order.total_amount, "currency": order.currency, "product_name": order.product_name,
                "product_sku": order.product_sku, "quantity": order.quantity},
-        account={"account_id": account.account_id, "tier": account.tier} if account else None,
+        account={"account_id": account.account_id, "tier": account.tier,
+                 "fraud_hold": account.fraud_hold} if account else None,
         shipment={"shipment_id": shipment.shipment_id, "status": shipment.status, "carrier": shipment.carrier,
-                  "tracking_number": shipment.tracking_number, "delivered_at": shipment.delivered_at} if shipment else None,
+                  "tracking_number": shipment.tracking_number, "delivered_at": shipment.delivered_at,
+                  "return_requested_at": shipment.return_requested_at,
+                  "return_delivered_at": shipment.return_delivered_at,
+                  "return_inspection_status": shipment.return_inspection_status} if shipment else None,
         past_refunds=[{"refund_id": r.refund_id, "amount": r.amount, "status": r.status, "created_at": r.created_at} for r in refunds],
     )
 

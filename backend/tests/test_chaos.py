@@ -105,6 +105,20 @@ def test_chaos_requires_explicit_enable_and_fixed_orders(db, client):
         run_chaos_scenario(db, "ORD-20260001")
 
 
+def test_chaos_api_contract_runs_both_fixed_scenarios(client):
+    seed_test_db(client[1])
+    api = client[0]
+    assert api.put("/api/chaos/state", json={"enabled": True}).json() == {"enabled": True}
+    temporary_503 = api.post("/api/chaos/run", json={"order_id": ORDER_503})
+    refund_timeout = api.post("/api/chaos/run", json={"order_id": ORDER_TIMEOUT})
+    assert temporary_503.status_code == refund_timeout.status_code == 200
+    assert temporary_503.json()["status"] == "failed_escalated"
+    assert temporary_503.json()["attempts"] == MAX_ATTEMPTS
+    assert refund_timeout.json()["status"] == "compensated_escalated"
+    operations = api.get("/api/chaos/operations").json()
+    assert {item["order_id"] for item in operations} >= {ORDER_503, ORDER_TIMEOUT}
+
+
 def test_exactly_three_seeded_injection_records_are_data(db, client):
     seed_test_db(client[1])
     notes = [a.customer_notes for a in db.query(Account).filter(Account.customer_notes.isnot(None)).all()]

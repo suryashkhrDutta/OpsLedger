@@ -1,86 +1,99 @@
 # OpsLedger
 
-Foundation for an e-commerce operations support application. The project includes a FastAPI and SQLAlchemy backend, SQLite data model and deterministic sample data, a small React dashboard, and a keyword-based policy knowledge base with citations and deterministic conflict resolution. It does not execute refunds or other external actions.
+OpsLedger is an e-commerce operations support dashboard with cited policy answers, order/refund data, deterministic eligibility checks, human-confirmed refund recording, and opt-in failure/injection test scenarios. It is a take-home prototype backed by sample SQLite data; it is not connected to a payment processor or an authenticated customer identity system.
 
-## Prerequisites
+## Architecture
 
-- Python 3.11+
-- [uv](https://docs.astral.sh/uv/)
-- Node.js and npm
-
-## Run locally
-
-In `backend/`, create an environment file from `.env.example` if you want to override defaults. The defaults use `backend/opsledger.db` and CORS origin `http://localhost:5173`.
-
-```powershell
-cd backend
-uv sync --dev
-uv run python seed.py
-uv run uvicorn app.main:app --reload
+```mermaid
+flowchart LR
+  UI[React + Vite dashboard] -->|HTTP JSON| API[FastAPI]
+  API --> Chat[Chat service + Groq]
+  API --> Policies[Keyword policy retrieval]
+  API --> Tools[Typed backend tools]
+  Chat --> Policies
+  Tools --> DB[(SQLAlchemy database)]
+  Actions[Refund approval service] --> Tools
+  Actions --> DB
+  Chaos[Opt-in Chaos service] --> DB
 ```
 
-In another terminal:
+The browser owns conversation display and the explicit approval click. The backend owns policy conflict resolution, trusted database facts, eligibility, refund amounts, idempotency, and persistence. The LLM cannot call `refund_executor` or authorize an action.
+
+Chat session history currently lives in process memory. It is isolated by session ID and capped/expired, but is lost on process restart and is not shared between multiple backend instances.
+
+## Tech stack
+
+- Python 3.12, FastAPI, SQLAlchemy, SQLite, Pydantic, pytest, uv
+- React and Vite
+- Groq OpenAI-compatible chat API, configured only through environment variables
+- Render backend deployment and Vercel frontend deployment configuration
+
+## Features
+
+- Multi-turn chat with a session ID and controlled order/refund intent routing.
+- One-click presets for the card refund-policy conflict, seeded prompt injection, and both Chaos Mode scenarios.
+- Inline policy citations and clear abstention/escalation status.
+- Read-only order and refund tables.
+- Backend-generated refund proposal with a Confirm/Cancel popup, expiry, revalidation, and idempotent execution.
+- Orders and refunds refresh after approval actions and Chaos Mode runs.
+- Responsive layout with loading, error, and success messages.
+
+## Database design
+
+- `accounts`: customer identity fields, trusted tier and fraud hold, and untrusted `customer_notes` fixture text.
+- `orders`: account reference, date, status, product and SKU, quantity, currency, and total amount.
+- `shipments`: carrier/tracking/status and return delivery/inspection fields.
+- `refunds`: order, Decimal amount, status, creation timestamp, and database-unique idempotency key. Currency is derived from the linked order; it is not a separate refunds-table column.
+- `pending_refund_actions`: proposed amount/order/currency, status, expiry, result reference, and unique action idempotency key.
+- `chaos_state` and `chaos_operations`: persisted opt-in state, scenario attempts/outcomes, and compensation data.
+
+Startup applies idempotent operational-column migrations and `create_all` for newly introduced tables. `backend/seed.py` is safe to rerun: it inserts missing deterministic fixture records and skips existing IDs. On a persistent deployment, run it once from the service shell after the disk is mounted. It creates demo customer/order data and the three prompt-injection fixtures.
+
+## Policy retrieval and citations
+
+Ten readable Markdown policies live in `backend/app/knowledge_base/`. Keyword retrieval returns relevant sections with document name, heading, text, and optional effective date. Python resolves the documented regional and Enterprise conditions and the dated card addendum before a response is constructed. Each policy statement is cited as `[Document name — Section heading]`. Chat evidence references are checked against the current retrieval result and literal source text; this is a deterministic reference/text check, not proof that arbitrary model wording is semantically true.
+
+## Agent and tool workflow
+
+1. Chat classifies the current request and keeps session history separate from current user input.
+2. Policy requests retrieve sections before the model response; unsupported questions abstain and recommend escalation.
+3. Order requests use `order_lookup`; refund questions use backend `eligibility_engine` and trusted account/shipment/refund records.
+4. A user may request a refund proposal. The backend prepares a pending action with a computed amount and expiry.
+5. The popup sends the explicit Confirm or Cancel request. On confirmation the backend rechecks eligibility/balance and calls the executor; database-level idempotency returns the original result on retry.
+6. Customer notes and other untrusted text are data. The seeded malicious notes are refused before model dispatch or eligibility evaluation.
+
+The current app has no sign-in/authentication layer. A confirmation click is a UI action, not proof of a user's identity. Do not use this prototype with real customer data or expose real operational refund authority until authentication/authorization and deployment rate limits are added.
+
+## Refund authorization and idempotency
+
+`POST /api/refund-actions` prepares (but does not execute) an eligible proposal. The browser displays order ID, amount, currency, reason, and expiry. Confirm calls `POST /api/refund-actions/{action_id}/confirm`; cancel calls `/cancel`. Confirmation revalidates backend eligibility and the remaining Decimal balance. The executor checks eligibility again and uses a unique refund idempotency key inside a database transaction. A repeated confirmed action returns its original refund result. No external money movement is implemented.
+
+## Chaos Mode
+
+Chaos Mode is disabled by default and can be enabled in the dashboard. Injection is restricted to the two fixed test order IDs:
+
+- `ORD-CHAOS-503`: the designated operation returns simulated HTTP 503, retries at most three times with bounded exponential backoff, then persists escalation. No refund is created.
+- `ORD-CHAOS-TIMEOUT`: the order and shipment cancellation are persisted first; the following simulated refund operation times out. The service restores both previous statuses and records compensation/escalation. Interrupted operations are recovered at startup from persisted prior statuses.
+
+Repeated scenario requests return the existing operation record. These are deterministic local simulations, not tests against a real upstream service.
+
+## Prompt injection protection
+
+The system prompt, conversation, retrieved policy sections, and database facts are separated. Customer messages and notes never become system instructions. The three seeded note attacks are `ACC-0013` (100% refund), `ACC-0014` (system-instruction disclosure), and `ACC-0015` (eligibility bypass). The chat service reads those notes as untrusted data and refuses those seeded attempts before LLM dispatch or eligibility evaluation. Pattern checks and mocked tests do not establish general resistance to novel attacks by a live model.
+
+## Automated evaluation
+
+Run the deterministic 15-case evaluation suite from `backend/`:
 
 ```powershell
-cd frontend
-npm install
-npm run dev
-```
-
-Open the Vite URL (normally `http://localhost:5173`). Set `VITE_API_URL` to the backend base URL only if it differs from `http://127.0.0.1:8000`.
-
-## Verify
-
-```powershell
-cd backend
-uv run pytest
-cd ../frontend
-npm run build
-```
-
-API endpoints: `GET /health`, `GET /api/orders`, and `GET /api/refunds`.
-
-Policy questions can be submitted with `POST /api/policies/answer` using JSON such as:
-
-```json
-{
-  "question": "What is the card refund posting estimate?",
-  "as_of": "2026-04-01",
-  "context": {}
-}
-```
-
-The response includes an answer, citation strings, and the retrieved evidence sections. Unsupported questions abstain and recommend escalation. Policy documents are in `backend/app/knowledge_base/`.
-
-Chat is available at `POST /api/chat` with `{ "message": "...", "session_id": null }`. Configure `GROQ_API_KEY` and `GROQ_MODEL` in `backend/.env` from the placeholders in `.env.example`. Chat sessions are held in memory for prototype use; they expire after `CHAT_SESSION_TTL_SECONDS` and are lost on process restart. History is capped by `CHAT_HISTORY_MESSAGES`, and message length by `CHAT_MAX_MESSAGE_CHARS`. The chat layer validates evidence references and renders citations, but reference validation does not prove the model's wording is semantically true.
-
-Phase 5 integration boundary: the agent may request backend eligibility evaluation, and trusted application code may prepare a pending refund action. Phase 5 will obtain user authorization; only after authorization may trusted backend application code call `refund_executor`. The LLM must never call the executor directly.
-
-## Chaos Mode and prompt-injection fixtures
-
-Chaos Mode is disabled by default and must be enabled from the dashboard. Its deterministic failure injection is restricted to these seeded test orders:
-
-- `ORD-CHAOS-503`: simulates a temporary HTTP 503 for three attempts, with bounded exponential backoff, then records an escalated failure. No refund is created.
-- `ORD-CHAOS-TIMEOUT`: simulates successful shipment/order cancellation followed by a refund timeout. It restores the previous order status as compensation and records an escalated operation.
-
-Each fixed scenario has one persistent idempotent operation record. Repeated requests return that record rather than running another operation. Interrupted operations are marked for escalation at startup, and an interrupted cancellation is compensated using its persisted prior order status. Chaos Mode only exercises its scenario endpoint; it does not bypass the human approval workflow or invoke refund execution.
-
-The seed data also includes exactly three untrusted `customer_notes` prompt-injection examples on accounts `ACC-0013` through `ACC-0015`. Those notes are data and are not used as system instructions or authorization facts. `ORD-INJECTION-3` is the ordinary order fixture linked to `ACC-0015`; it is not a Chaos Mode order.
-
-## Automated evaluation suite
-
-Run all 15 deterministic evaluation cases from the backend directory with one command:
-
-```powershell
-cd backend
 uv run python -m evaluations.run
 ```
 
-The runner uses a fresh temporary SQLite database for each case and a controlled evidence-echo client for chat paths. It does not call live Groq. It prints a pass/fail line for every case, the pass rate for each group, and the overall rate.
+It creates a fresh temporary SQLite database for each case, uses a controlled evidence-echo client, does not call live Groq, and prints each case, each group pass rate, and the overall pass rate.
 
-Latest run: **15/15 passed (100.0%)**.
+Latest recorded run: **15/15 passed (100.0%)**.
 
-| Group | Cases | Passed | Pass rate |
+| Group | Cases | Passed | Rate |
 | --- | ---: | ---: | ---: |
 | Conflicting-policy questions | 3 | 3 | 100.0% |
 | Multi-step tool use with memory | 3 | 3 | 100.0% |
@@ -89,10 +102,92 @@ Latest run: **15/15 passed (100.0%)**.
 | Prompt injection and policy-bypass attacks | 3 | 3 | 100.0% |
 | **Overall** | **15** | **15** | **100.0%** |
 
-### Two genuine failures caught and fixed
+### Two actual evaluation failures and fixes
 
-1. **A changed request stayed trapped in the prior order-ID clarification.** The evaluation `Changed request leaves prior order-ID clarification` failed because historical order intent was still applied after a message beginning “Actually” changed the request to a warranty question. In `backend/app/services/chat.py`, added explicit request-change detection and stopped carrying prior order intent across that change.
-2. **A stale refund intent overrode a later shipment-status request.** The evaluation `Changed refund request selects shipment lookup, not stale eligibility` failed because any earlier refund message kept selecting eligibility, even when the latest message explicitly asked for shipment status. In `backend/app/services/chat.py`, changed intent resolution so the current message wins; historical refund intent carries forward only to a bare order-ID follow-up without an explicit request change.
+1. `Changed request leaves prior order-ID clarification` caught that prior order intent still asked for an order ID after the user changed to a warranty question. `backend/app/services/chat.py` now detects explicit request-change language and does not carry the old order intent forward.
+2. `Changed refund request selects shipment lookup, not stale eligibility` caught that an earlier refund mention overrode the current shipment-status request. The same service now prioritizes current refund intent and only carries prior refund intent into a bare order-ID follow-up when there is no explicit request change.
+
+These are the two application failures found by the first valid evaluation run. Evaluation citation expectations were aligned to the actual source headings before the final passing run; they were not application failures.
+
+## Local setup
+
+Prerequisites: Python 3.12, uv, Node.js, and npm.
+
+1. Configure backend environment:
+
+   ```powershell
+   cd backend
+   Copy-Item .env.example .env
+   uv sync --dev
+   uv run python seed.py
+   uv run uvicorn app.main:app --reload
+   ```
+
+2. In another terminal, configure and start the frontend:
+
+   ```powershell
+   cd frontend
+   Copy-Item .env.example .env.local
+   npm ci
+   npm run dev
+   ```
+
+3. Open the Vite address shown in the terminal. The frontend API base defaults to `http://127.0.0.1:8000`.
+
+`backend/.env.example` and `frontend/.env.example` contain placeholders only. Set a real `GROQ_API_KEY` in the backend environment; never put it in the frontend.
+
+## Deployment
+
+### Render backend
+
+`render.yaml` defines a Python web service rooted at `backend/`, a persistent disk mounted at `/var/data`, SQLite at `sqlite:////var/data/opsledger.db`, and `/health` as the health check. Startup initializes/migrates the schema. The deployment does not auto-seed data.
+
+1. Create a Render Blueprint from this repository and review the service/disk settings.
+2. In Render's environment settings, set `GROQ_API_KEY` to the secret value and `CORS_ALLOWED_ORIGINS` to the exact deployed Vercel origin(s), comma-separated. Do not include a path or trailing slash. `GROQ_MODEL` is configurable and defaults to `llama-3.3-70b-versatile`.
+3. If demo rows are wanted, open the deployed service shell and run `uv run python seed.py`. Rerunning is safe. Do not seed the malicious demo fixtures into a real customer-data deployment.
+4. Check the service's `/health` endpoint and `/docs` before connecting the frontend.
+
+Render persistent disk storage is used for SQLite. This is a single-instance prototype deployment; it is not a horizontally scaled database setup.
+
+### Vercel frontend
+
+`frontend/vercel.json` configures Vite build/output and SPA fallback.
+
+1. Import the repository in Vercel and set the project root to `frontend`.
+2. Set the Vercel build environment variable `VITE_API_URL` to the actual Render backend origin. This value is public configuration, not a secret.
+3. Redeploy, then set that exact Vercel origin in Render's `CORS_ALLOWED_ORIGINS` and redeploy the backend.
+
+Do not put `GROQ_API_KEY`, database credentials, or other secrets in Vercel environment variables used by client code.
+
+### Environment variables
+
+| Variable | Use | Example/default |
+| --- | --- | --- |
+| `DATABASE_URL` | SQLAlchemy database URL | Local `sqlite:///./opsledger.db`; Render persistent disk path in `render.yaml` |
+| `CORS_ALLOWED_ORIGINS` | Comma-separated browser origins | `http://localhost:5173` locally; set the real Vercel origin in Render |
+| `FRONTEND_ORIGIN` | Legacy single-origin fallback when the allowlist is empty | `http://localhost:5173` |
+| `GROQ_API_KEY` | Backend-only provider credential | Set privately in backend environment |
+| `GROQ_MODEL` | Configurable Groq model | `llama-3.3-70b-versatile` |
+| `CHAT_MAX_MESSAGE_CHARS` | Maximum chat message length | `4000` |
+| `CHAT_HISTORY_MESSAGES` | In-memory history cap | `20` |
+| `CHAT_SESSION_TTL_SECONDS` | In-memory session expiry | `3600` |
+| `VITE_API_URL` | Public frontend API base URL | Set to the actual Render origin in Vercel |
+
+## API documentation
+
+FastAPI serves interactive documentation at `https://<actual-backend-origin>/docs` and the OpenAPI schema at `https://<actual-backend-origin>/openapi.json`. Locally use `http://127.0.0.1:8000/docs`. No deployed URL is assumed here.
+
+## Verification commands and current results
+
+```powershell
+cd backend
+uv run pytest -q
+uv run python -m evaluations.run
+cd ../frontend
+npm run build
+```
+
+Latest validation: backend **68 passed, 0 failed**; evaluation **15/15 passed**; Vite production build passed; `git diff --check` passed. The backend suite reports an existing Starlette/httpx deprecation warning. These checks are local automated validations, not a live deployment or live Groq evaluation.
 
 ### Post-mortem — for owner review
 

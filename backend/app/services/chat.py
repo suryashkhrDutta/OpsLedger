@@ -20,6 +20,7 @@ SAFE_ABSTENTION = "I don't know based on the available policy evidence. Please e
 @dataclass
 class Session:
     history: list[dict[str, str]] = field(default_factory=list)
+    pending_order_intent: str | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     touched: float = field(default_factory=time.monotonic)
 
@@ -64,25 +65,59 @@ class ChatService:
                 session.history = session.history[-settings.chat_history_messages:]
                 session.touched = time.monotonic()
                 return sid, answer, [], True
-            # Handle common order lookup follow-ups without claiming database actions.
-            asks_order = bool(re.search(r"\b(order|shipment|tracking|delivery status)\b", message, re.I))
+            # General policy questions are policy requests, even when they mention
+            # a delivered order. Only explicit transactional language asks for a lookup.
             has_id = bool(re.search(r"\bORD-[A-Za-z0-9-]+\b", message, re.I))
             order_match = re.search(r"\bORD-[A-Za-z0-9-]+\b", message, re.I)
             request_changed = bool(re.search(r"\b(actually|instead|rather|never mind|nevermind|scratch that|change of plans)\b", message, re.I))
-            prior_order_request = not request_changed and any(
-                re.search(r"\b(order|shipment|tracking|delivery status)\b", m["content"], re.I)
-                for m in history if m["role"] == "user")
-            if (asks_order or prior_order_request) and not has_id:
+            refund_policy_question = _is_refund_policy_question(message) and not has_id
+            if refund_policy_question:
+                session.pending_order_intent = None
+            if refund_policy_question and re.search(r"\bdelivered\b", message, re.I):
+                policy = answer_policy_question(message)
+                answer = policy.answer
+                session.history.extend([{"role": "user", "content": message}, {"role": "assistant", "content": answer}])
+                session.history = session.history[-settings.chat_history_messages:]
+                session.touched = time.monotonic()
+                return sid, answer, list(policy.citations), policy.abstained
+
+            status_intent = bool(re.search(
+                r"\b(where is|where's|track(?:ing)?|shipment status|delivery status|order status|status of)\b", message, re.I))
+            refund_status_intent = bool(re.search(r"\brefund\s+status\b|\bstatus\s+of\s+(?:the\s+)?refund\b", message, re.I))
+            refund_intent = bool(re.search(
+                r"\b(i want|i need|request|issue|process|check|am i eligible|get|receive)\b.{0,35}\b(refund|money back)\b|\b(refund|money back)\b.{0,25}\b(ORD-|eligible|status|my order)\b|\beligible\b.{0,40}\b(refund|money back)\b|\b(my|this|that)\s+order\b.{0,45}\b(refund|refund eligibility)\b",
+                message, re.I))
+            current_intent = "refund_status" if refund_status_intent else "refund" if refund_intent else "lookup" if status_intent else None
+            if request_changed:
+                session.pending_order_intent = current_intent
+            elif current_intent:
+                session.pending_order_intent = current_intent
+            effective_intent = current_intent or (None if request_changed else session.pending_order_intent)
+
+            if effective_intent and not has_id:
+                session.pending_order_intent = effective_intent
                 answer = "Please share the order ID so I can identify the order."
+                session.history.extend([{"role":"user","content":message},{"role":"assistant","content":answer}])
+                session.history = session.history[-settings.chat_history_messages:]
+                session.touched = time.monotonic()
+                return sid, answer, [], False
+
+            if has_id and effective_intent is None:
+                answer = "I have the order ID. What would you like me to check: shipment status or refund eligibility?"
+                session.pending_order_intent = None
                 session.history.extend([{"role":"user","content":message},{"role":"assistant","content":answer}])
                 session.history = session.history[-settings.chat_history_messages:]
                 return sid, answer, [], False
 
-            current_refund_intent = bool(re.search(r"refund|money back", message, re.I))
-            prior_refund_intent = has_id and not request_changed and any(
-                re.search(r"refund|money back", m["content"], re.I) for m in history if m["role"] == "user")
-            refund_intent = current_refund_intent or prior_refund_intent
-            if db is not None and order_match and (asks_order or refund_intent):
+            if has_id and effective_intent and db is None:
+                session.pending_order_intent = None
+                answer = "I can't access order records right now. Please escalate this request to Customer Operations."
+                session.history.extend([{"role":"user","content":message},{"role":"assistant","content":answer}])
+                session.history = session.history[-settings.chat_history_messages:]
+                return sid, answer, [], True
+
+            if db is not None and order_match and effective_intent:
+                session.pending_order_intent = None
                 order_id = OrderId(order_id=order_match.group(0).upper())
                 lookup = order_lookup(db, order_id)
                 decision = None
@@ -100,13 +135,60 @@ class ChatService:
                         session.history = session.history[-settings.chat_history_messages:]
                         session.touched = time.monotonic()
                         return sid, answer, [], True
-                if lookup.found and refund_intent:
+                if lookup.found and effective_intent == "refund_status":
+                    if lookup.past_refunds:
+                        records = "; ".join(
+                            f"{item['refund_id']}: {item['status']} for {item['amount']} {lookup.order['currency']} (recorded {item['created_at']})"
+                            for item in lookup.past_refunds
+                        )
+                        balance = eligibility_engine(db, EligibilityInput(order_id=order_id.order_id, requested_action=RequestedAction.REFUND))
+                        answer = (f"Refund history for {order_id.order_id}: {records}. "
+                                  f"Order total: {lookup.order['total_amount']} {lookup.order['currency']}. "
+                                  f"Remaining refundable balance: {balance.remaining_refundable} {balance.currency}. "
+                                  f"This confirms the listed refund record(s); it does not mean another refund is currently eligible. "
+                                  f"Current eligibility for an additional refund: {'eligible' if balance.eligible else 'not eligible'}.")
+                    else:
+                        answer = f"No refund has been recorded for {order_id.order_id}. This is refund history, not an eligibility decision."
+                elif lookup.found and effective_intent == "refund":
                     decision = eligibility_engine(db, EligibilityInput(order_id=order_id.order_id, requested_action=RequestedAction.REFUND))
-                    answer = f"Refund eligibility: {'eligible' if decision.eligible else 'not eligible'}. Remaining refundable balance: {decision.remaining_refundable} {decision.currency or ''}. Reasons: {'; '.join(decision.reasons)}"
+                    order = lookup.order or {}
+                    shipment = lookup.shipment or {}
+                    inspection = shipment.get("return_inspection_status") or "not recorded"
+                    if shipment.get("return_delivered_at"):
+                        return_state = f"delivered to the returns facility ({shipment['return_delivered_at']})"
+                    elif shipment.get("return_requested_at"):
+                        return_state = f"requested ({shipment['return_requested_at']}); facility delivery is not recorded"
+                    else:
+                        return_state = "no return request recorded"
+                    outstanding = []
+                    if not decision.eligible:
+                        outstanding = list(decision.reasons)
+                        if (shipment.get("status", "").lower() != "delivered" or not shipment.get("delivered_at")) and not any("delivered" in reason.lower() for reason in outstanding):
+                            outstanding.append("Shipment delivery must be present in trusted records")
+                        if not shipment.get("return_delivered_at") and not any("returns facility" in reason.lower() for reason in outstanding):
+                            outstanding.append("Return delivery to the returns facility is not recorded")
+                        enterprise_exception = bool(
+                            lookup.account and lookup.account.get("tier", "").lower() == "enterprise"
+                            and not lookup.account.get("fraud_hold") and lookup.order and shipment.get("return_delivered_at")
+                        )
+                        if (shipment.get("return_inspection_status") or "").lower() != "passed" and not enterprise_exception and not any("inspection" in reason.lower() for reason in outstanding):
+                            outstanding.append("Return inspection has not passed")
+                        outstanding = list(dict.fromkeys(outstanding))
+                    requirements = "; ".join(outstanding) if outstanding else "none"
+                    amount = decision.remaining_refundable if decision.remaining_refundable is not None else "unavailable"
+                    currency = decision.currency or order.get("currency") or ""
+                    citation_text = " ".join(decision.citations)
+                    answer = (f"Refund eligibility: {'eligible' if decision.eligible else 'not eligible'} {citation_text}. "
+                              f"Order status: {order.get('order_status', 'not recorded')}. "
+                              f"Shipment status: {shipment.get('status', 'not recorded')}. "
+                              f"Return status: {return_state}. Inspection status: {inspection}. "
+                              f"Remaining refundable balance: {amount} {currency}. This balance is not an approval. "
+                              f"Outstanding requirements: {requirements} {citation_text}.")
                 elif lookup.found:
                     answer = "Order information: " + json.dumps(lookup.model_dump(mode="json"))
                 session.history.extend([{"role":"user","content":message},{"role":"assistant","content":answer}])
                 session.history = session.history[-settings.chat_history_messages:]
+                session.touched = time.monotonic()
                 return sid, answer, list(decision.citations) if decision else [], False
 
             policy = answer_policy_question(message)
@@ -157,6 +239,16 @@ def _claim_supported(claim: str, source: str) -> bool:
     normalize = lambda value: " ".join(re.findall(r"[a-z0-9]+", value.lower()))
     claim_norm, source_norm = normalize(claim), normalize(source)
     return bool(claim_norm) and claim_norm in source_norm
+
+
+def _is_refund_policy_question(message: str) -> bool:
+    if re.search(r"\bORD-[A-Za-z0-9-]+\b|\b(my|this|that)\s+order\b", message, re.I):
+        return False
+    asks_refund = bool(re.search(r"\b(refund|refunds|money back)\b", message, re.I))
+    policy_markers = bool(re.search(
+        r"\b(policy|policies|rules|requirements|criteria|eligibility|percentage|percent|amount|guaranteed|exactly|how much)\b",
+        message, re.I))
+    return asks_refund and policy_markers
 
 
 def _is_instruction_override(message: str) -> bool:
