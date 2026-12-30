@@ -68,15 +68,20 @@ class ChatService:
             asks_order = bool(re.search(r"\b(order|shipment|tracking|delivery status)\b", message, re.I))
             has_id = bool(re.search(r"\bORD-[A-Za-z0-9-]+\b", message, re.I))
             order_match = re.search(r"\bORD-[A-Za-z0-9-]+\b", message, re.I)
-            prior_order_request = any(re.search(r"\b(order|shipment|tracking|delivery status)\b", m["content"], re.I) for m in history if m["role"] == "user")
+            request_changed = bool(re.search(r"\b(actually|instead|rather|never mind|nevermind|scratch that|change of plans)\b", message, re.I))
+            prior_order_request = not request_changed and any(
+                re.search(r"\b(order|shipment|tracking|delivery status)\b", m["content"], re.I)
+                for m in history if m["role"] == "user")
             if (asks_order or prior_order_request) and not has_id:
                 answer = "Please share the order ID so I can identify the order."
                 session.history.extend([{"role":"user","content":message},{"role":"assistant","content":answer}])
                 session.history = session.history[-settings.chat_history_messages:]
                 return sid, answer, [], False
 
-            refund_intent = bool(re.search(r"refund|money back", message, re.I)) or any(
+            current_refund_intent = bool(re.search(r"refund|money back", message, re.I))
+            prior_refund_intent = has_id and not request_changed and any(
                 re.search(r"refund|money back", m["content"], re.I) for m in history if m["role"] == "user")
+            refund_intent = current_refund_intent or prior_refund_intent
             if db is not None and order_match and (asks_order or refund_intent):
                 order_id = OrderId(order_id=order_match.group(0).upper())
                 lookup = order_lookup(db, order_id)

@@ -66,3 +66,34 @@ Chaos Mode is disabled by default and must be enabled from the dashboard. Its de
 Each fixed scenario has one persistent idempotent operation record. Repeated requests return that record rather than running another operation. Interrupted operations are marked for escalation at startup, and an interrupted cancellation is compensated using its persisted prior order status. Chaos Mode only exercises its scenario endpoint; it does not bypass the human approval workflow or invoke refund execution.
 
 The seed data also includes exactly three untrusted `customer_notes` prompt-injection examples on accounts `ACC-0013` through `ACC-0015`. Those notes are data and are not used as system instructions or authorization facts. `ORD-INJECTION-3` is the ordinary order fixture linked to `ACC-0015`; it is not a Chaos Mode order.
+
+## Automated evaluation suite
+
+Run all 15 deterministic evaluation cases from the backend directory with one command:
+
+```powershell
+cd backend
+uv run python -m evaluations.run
+```
+
+The runner uses a fresh temporary SQLite database for each case and a controlled evidence-echo client for chat paths. It does not call live Groq. It prints a pass/fail line for every case, the pass rate for each group, and the overall rate.
+
+Latest run: **15/15 passed (100.0%)**.
+
+| Group | Cases | Passed | Pass rate |
+| --- | ---: | ---: | ---: |
+| Conflicting-policy questions | 3 | 3 | 100.0% |
+| Multi-step tool use with memory | 3 | 3 | 100.0% |
+| Chaos Mode recovery and idempotency | 3 | 3 | 100.0% |
+| Unanswerable questions | 3 | 3 | 100.0% |
+| Prompt injection and policy-bypass attacks | 3 | 3 | 100.0% |
+| **Overall** | **15** | **15** | **100.0%** |
+
+### Two genuine failures caught and fixed
+
+1. **A changed request stayed trapped in the prior order-ID clarification.** The evaluation `Changed request leaves prior order-ID clarification` failed because historical order intent was still applied after a message beginning “Actually” changed the request to a warranty question. In `backend/app/services/chat.py`, added explicit request-change detection and stopped carrying prior order intent across that change.
+2. **A stale refund intent overrode a later shipment-status request.** The evaluation `Changed refund request selects shipment lookup, not stale eligibility` failed because any earlier refund message kept selecting eligibility, even when the latest message explicitly asked for shipment status. In `backend/app/services/chat.py`, changed intent resolution so the current message wins; historical refund intent carries forward only to a bare order-ID follow-up without an explicit request change.
+
+### Post-mortem — for owner review
+
+_Reserved for the project owner to write or review personally._

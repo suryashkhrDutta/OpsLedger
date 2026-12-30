@@ -24,6 +24,35 @@ def test_multiturn_history_and_request_change():
     assert any(m["content"] == "Hi" for m in client.calls[-1])
 
 
+def test_changed_request_clears_prior_order_id_clarification():
+    service = ChatService(FakeClient())
+    sid, first, _, _ = service.respond("Where is my order?")
+    sid2, answer, citations, abstained = service.respond("Actually, what is the warranty coverage?", sid)
+    assert sid == sid2 and "order ID" in first
+    assert not abstained and "order ID" not in answer
+    assert citations and "Warranty" in citations[0]
+
+
+def test_changed_refund_request_does_not_override_shipment_lookup(db, client):
+    from unittest.mock import patch
+    from tests.conftest import seed_test_db
+    import app.services.chat as chat_module
+    seed_test_db(client[1])
+    service = ChatService(FakeClient())
+    sid, _, _, _ = service.respond("I want a refund", db=db)
+    calls = []
+    original_eligibility = chat_module.eligibility_engine
+    def tracked_eligibility(*args, **kwargs):
+        calls.append("eligibility")
+        return original_eligibility(*args, **kwargs)
+    with patch.object(chat_module, "eligibility_engine", side_effect=tracked_eligibility):
+        sid2, answer, _, abstained = service.respond(
+            "Actually, where is the shipment for ORD-20260009?", session_id=sid, db=db)
+    assert sid == sid2 and not abstained
+    assert answer.startswith("Order information:")
+    assert calls == []
+
+
 def test_missing_order_id_then_followup_id():
     client = FakeClient()
     service = ChatService(client)
