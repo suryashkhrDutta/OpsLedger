@@ -38,7 +38,9 @@ def seed(session_factory=SessionLocal, target_engine=None):
                 continue
             name, sku, price = PRODUCTS[(index - 1) % len(PRODUCTS)]
             quantity = 1 + (index % 3)
-            status = STATUSES[(index - 1) % len(STATUSES)]
+            # Keep the designated positive refund demo order consistent with its
+            # delivered shipment and passed return inspection below.
+            status = "delivered" if index == 9 else STATUSES[(index - 1) % len(STATUSES)]
             order_date = date(2026, 1, 1) + timedelta(days=index * 9)
             db.add(Order(order_id=oid, account_id=f"ACC-{((index - 1) % 12) + 1:04d}", order_date=order_date,
                          order_status=status, total_amount=price * quantity, currency="USD", product_name=name,

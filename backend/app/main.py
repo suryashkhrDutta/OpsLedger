@@ -13,13 +13,23 @@ from app.config import settings
 from app.database import init_db
 from app.database import SessionLocal
 from app.services.chaos import recover_interrupted_chaos_operations
+from seed import seed
+
+
+def initialize_application_data() -> None:
+    """Initialize schema, optionally add missing demo fixtures, then recover work."""
+    init_db()
+    if settings.auto_seed_demo_data:
+        # The Render service root is backend/, so seed.py is importable as `seed`.
+        # Pass the live application factory/engine so startup and seed use the same DB.
+        seed(session_factory=SessionLocal, target_engine=SessionLocal.kw["bind"])
+    with SessionLocal() as db:
+        recover_interrupted_chaos_operations(db)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    init_db()
-    with SessionLocal() as db:
-        recover_interrupted_chaos_operations(db)
+    initialize_application_data()
     yield
 
 

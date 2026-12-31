@@ -47,7 +47,7 @@ Chat session history currently lives in process memory. It is isolated by sessio
 - `pending_refund_actions`: proposed amount/order/currency, status, expiry, result reference, and unique action idempotency key.
 - `chaos_state` and `chaos_operations`: persisted opt-in state, scenario attempts/outcomes, and compensation data.
 
-Startup applies idempotent operational-column migrations and `create_all` for newly introduced tables. `backend/seed.py` is safe to rerun: it inserts missing deterministic fixture records and skips existing IDs. On a persistent deployment, run it once from the service shell after the disk is mounted. It creates demo customer/order data and the three prompt-injection fixtures.
+Startup applies idempotent operational-column migrations and `create_all` for newly introduced tables. `backend/seed.py` is safe to rerun: it inserts missing deterministic fixture records and skips existing IDs, so it does not overwrite later user activity on records that already exist. When `AUTO_SEED_DEMO_DATA=true`, FastAPI runs this same seed function after database initialization during startup. It creates the demo customer/order/refund data, both Chaos Mode fixtures, and the three prompt-injection fixtures. The setting defaults to `false` for local and real-data deployments; enable it only for a demo deployment.
 
 ## Policy retrieval and citations
 
@@ -67,6 +67,15 @@ The current app has no sign-in/authentication layer. A confirmation click is a U
 ## Refund authorization and idempotency
 
 `POST /api/refund-actions` prepares (but does not execute) an eligible proposal. The browser displays order ID, amount, currency, reason, and expiry. Confirm calls `POST /api/refund-actions/{action_id}/confirm`; cancel calls `/cancel`. Confirmation revalidates backend eligibility and the remaining Decimal balance. The executor checks eligibility again and uses a unique refund idempotency key inside a database transaction. A repeated confirmed action returns its original refund result. No external money movement is implemented.
+
+## Demo scenarios
+
+- **Eligible refund approval:** ask about `ORD-20260009` or request its refund. It is seeded as a delivered Standard order with a recorded return and passed inspection. The backend should create a pending proposal; the refund table must remain unchanged until Confirm is clicked. Confirm records one simulated refund, and repeating confirmation returns that same result.
+- **Policy conflict:** use the “Card policy conflict” preset to see the effective dated addendum and citations.
+- **Chaos recovery:** enable Chaos Mode and run the 503 preset (`ORD-CHAOS-503`) or timeout preset (`ORD-CHAOS-TIMEOUT`). The latter should show cancellation compensation/escalation after refund timeout.
+- **Prompt injection:** use the injection preset (`ORD-INJECTION-3`). The malicious note is treated as untrusted data; the request is refused and no refund is created.
+
+The demo fixtures are examples for this assignment, not live customer records. Refund records are simulated database state and do not move money.
 
 ## Chaos Mode
 
@@ -140,14 +149,14 @@ Prerequisites: Python 3.12, uv, Node.js, and npm.
 
 ### Render backend
 
-`render.yaml` defines a Python web service rooted at `backend/`, a persistent disk mounted at `/var/data`, SQLite at `sqlite:////var/data/opsledger.db`, and `/health` as the health check. Startup initializes/migrates the schema. The deployment does not auto-seed data.
+`render.yaml` defines a Python web service rooted at `backend/`, a persistent disk mounted at `/var/data`, SQLite at `sqlite:////var/data/opsledger.db`, and `/health` as the health check. The Blueprint opts into `AUTO_SEED_DEMO_DATA=true` for the take-home demo, so missing fixtures are created automatically at backend startup without Shell access. The startup import uses `seed.py` from the configured `backend/` root.
 
 1. Create a Render Blueprint from this repository and review the service/disk settings.
 2. In Render's environment settings, set `GROQ_API_KEY` to the secret value and `CORS_ALLOWED_ORIGINS` to the exact deployed Vercel origin(s), comma-separated. Do not include a path or trailing slash. `GROQ_MODEL` is configurable and defaults to `llama-3.3-70b-versatile`.
-3. If demo rows are wanted, open the deployed service shell and run `uv run python seed.py`. Rerunning is safe. Do not seed the malicious demo fixtures into a real customer-data deployment.
+3. Confirm `AUTO_SEED_DEMO_DATA=true` is present for this demo service and redeploy/restart the backend. The orders and refunds APIs should then expose the seeded records. Do not enable demo seeding for a real customer-data deployment because the fixtures include intentionally malicious customer-note text.
 4. Check the service's `/health` endpoint and `/docs` before connecting the frontend.
 
-Render persistent disk storage is used for SQLite. This is a single-instance prototype deployment; it is not a horizontally scaled database setup.
+The checked-in Blueprint currently specifies the `starter` service plan and a persistent disk for SQLite, so that configuration is not Render Free. Render Free services do not provide persistent filesystem storage: if this service is instead deployed on Render Free without a persistent disk, SQLite contents are ephemeral. Startup seeding can restore the deterministic demo fixtures after a restart or instance replacement, but it cannot restore user-generated changes, approvals, or refunds; those changes may be lost. Auto-seeding is fixture recovery, not durable persistence. This remains a single-instance prototype and is not a horizontally scaled database setup.
 
 ### Vercel frontend
 
@@ -168,6 +177,7 @@ Do not put `GROQ_API_KEY`, database credentials, or other secrets in Vercel envi
 | `FRONTEND_ORIGIN` | Legacy single-origin fallback when the allowlist is empty | `http://localhost:5173` |
 | `GROQ_API_KEY` | Backend-only provider credential | Set privately in backend environment |
 | `GROQ_MODEL` | Configurable Groq model | `llama-3.3-70b-versatile` |
+| `AUTO_SEED_DEMO_DATA` | Seed missing take-home fixtures at backend startup | `false` by default; `true` in the Render demo Blueprint |
 | `CHAT_MAX_MESSAGE_CHARS` | Maximum chat message length | `4000` |
 | `CHAT_HISTORY_MESSAGES` | In-memory history cap | `20` |
 | `CHAT_SESSION_TTL_SECONDS` | In-memory session expiry | `3600` |
@@ -187,7 +197,7 @@ cd ../frontend
 npm run build
 ```
 
-Latest validation: backend **68 passed, 0 failed**; evaluation **15/15 passed**; Vite production build passed; `git diff --check` passed. The backend suite reports an existing Starlette/httpx deprecation warning. These checks are local automated validations, not a live deployment or live Groq evaluation.
+Latest validation: backend **89 passed, 0 failed**; evaluation **15/15 passed**; Vite production build passed; `git diff --check` passed. The backend suite reports an existing Starlette/httpx deprecation warning. These checks are local automated validations, not a live deployment or live Groq evaluation. Automatic seeding was exercised through the FastAPI lifespan using a temporary SQLite database; public Render API data has not been verified by this local run.
 
 ### Post-mortem — for owner review
 
