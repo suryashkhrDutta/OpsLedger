@@ -2,7 +2,31 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 
-const API = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000').replace(/\/$/, '');
+const API_BASE_URL = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
+const HEALTH_MAX_RETRIES = 5;
+const HEALTH_RETRY_BASE_MS = 1000;
+const HEALTH_RETRY_MAX_MS = 8000;
+
+function apiUrl(path) {
+  return `${API_BASE_URL}/${String(path).replace(/^\/+/, '')}`;
+}
+
+function apiFetch(path, options) {
+  return fetch(apiUrl(path), options);
+}
+
+async function checkBackendHealth() {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await apiFetch('/health', { cache: 'no-store', signal: controller.signal });
+    const data = await readResponse(response, `Backend health check failed (HTTP ${response.status}).`);
+    if (data.status !== 'ok') throw new Error('Backend health endpoint returned an unexpected status.');
+    return data;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
 
 async function readResponse(response, fallback) {
   const data = await response.json().catch(() => ({}));
@@ -28,6 +52,7 @@ function DataTable({ title, count, columns, rows, empty, loading }) {
 
 function App() {
   const [health, setHealth] = React.useState('checking');
+  const [healthMessage, setHealthMessage] = React.useState('Checking backend connection…');
   const [mobileNavOpen, setMobileNavOpen] = React.useState(false);
   const [orders, setOrders] = React.useState([]);
   const [refunds, setRefunds] = React.useState([]);
@@ -48,11 +73,49 @@ function App() {
   const [selectedOrder, setSelectedOrder] = React.useState(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
   const transcriptRef = React.useRef(null);
+  const healthCheckInFlight = React.useRef(false);
+  const healthRetryTimer = React.useRef(null);
+  const healthFailureCount = React.useRef(0);
+
+  const checkHealth = React.useCallback(async ({ resetRetries = false } = {}) => {
+    if (healthCheckInFlight.current) return;
+    if (healthRetryTimer.current !== null) {
+      window.clearTimeout(healthRetryTimer.current);
+      healthRetryTimer.current = null;
+    }
+    if (resetRetries) healthFailureCount.current = 0;
+    healthCheckInFlight.current = true;
+    setHealth('checking');
+    setHealthMessage('Checking backend connection…');
+    try {
+      await checkBackendHealth();
+      healthFailureCount.current = 0;
+      setHealth('connected');
+      setHealthMessage('Backend health check succeeded.');
+    } catch {
+      healthFailureCount.current += 1;
+      const failure = healthFailureCount.current;
+      if (failure <= HEALTH_MAX_RETRIES) {
+        const delay = Math.min(HEALTH_RETRY_BASE_MS * (2 ** (failure - 1)), HEALTH_RETRY_MAX_MS);
+        setHealth('checking');
+        setHealthMessage(`Connection check failed. Retrying in ${Math.ceil(delay / 1000)}s (${failure}/${HEALTH_MAX_RETRIES})…`);
+        healthRetryTimer.current = window.setTimeout(() => {
+          healthRetryTimer.current = null;
+          void checkHealth();
+        }, delay);
+      } else {
+        setHealth('unavailable');
+        setHealthMessage('Backend unavailable after retries. Check the configured API URL, CORS, or browser request blocking, then retry.');
+      }
+    } finally {
+      healthCheckInFlight.current = false;
+    }
+  }, []);
 
   async function refreshTables() {
     setTablesLoading(true);
     try {
-      const [orderResponse, refundResponse] = await Promise.all([fetch(`${API}/api/orders`), fetch(`${API}/api/refunds`)]);
+      const [orderResponse, refundResponse] = await Promise.all([apiFetch('/api/orders'), apiFetch('/api/refunds')]);
       const [orderData, refundData] = await Promise.all([readResponse(orderResponse, 'Could not load orders.'), readResponse(refundResponse, 'Could not load refunds.')]);
       setOrders(orderData); setRefunds(refundData); setPageError('');
     } catch (error) { setPageError(error.message || 'Could not load backend data.'); throw error; }
@@ -60,16 +123,30 @@ function App() {
   }
 
   async function refreshChaosOperations() {
-    try { const response = await fetch(`${API}/api/chaos/operations`); if (response.ok) setChaosOperations(await response.json()); }
-    catch { /* retain the last recorded operation view */ }
+    try {
+      const response = await apiFetch('/api/chaos/operations');
+      const data = await readResponse(response, 'Could not load Chaos Mode operations.');
+      setChaosOperations(data);
+    } catch (error) {
+      setPageError(error.message || 'Could not load Chaos Mode operations.');
+    }
   }
 
   React.useEffect(() => {
-    fetch(`${API}/health`).then((response) => readResponse(response, 'Backend unavailable.')).then((data) => setHealth(data.status === 'ok' ? 'online' : 'unavailable')).catch(() => setHealth('offline'));
+    void checkHealth({ resetRetries: true });
     refreshTables().catch(() => {});
-    fetch(`${API}/api/chaos/state`).then((response) => readResponse(response, 'Chaos Mode state unavailable.')).then((data) => setChaos(Boolean(data.enabled))).catch(() => {});
+    apiFetch('/api/chaos/state').then((response) => readResponse(response, 'Chaos Mode state unavailable.')).then((data) => setChaos(Boolean(data.enabled))).catch((error) => setPageError(error.message || 'Chaos Mode state unavailable.'));
     refreshChaosOperations();
-  }, []);
+    const onOnline = () => { void checkHealth({ resetRetries: true }); };
+    const onVisibility = () => { if (document.visibilityState === 'visible') void checkHealth({ resetRetries: true }); };
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (healthRetryTimer.current !== null) window.clearTimeout(healthRetryTimer.current);
+    };
+  }, [checkHealth]);
 
   React.useEffect(() => { if (transcriptRef.current) transcriptRef.current.scrollTop = transcriptRef.current.scrollHeight; }, [messages, chatBusy]);
   React.useEffect(() => { const handler = (event) => selectOrder(event.detail); window.addEventListener('select-order', handler); return () => window.removeEventListener('select-order', handler); }, []);
@@ -77,7 +154,7 @@ function App() {
   async function selectOrder(orderId) {
     if (!orderId) return;
     setDetailLoading(true);
-    try { const response = await fetch(`${API}/api/orders/${encodeURIComponent(orderId)}/review`); const data = await readResponse(response, 'Could not load order details.'); setSelectedOrder(data); }
+    try { const response = await apiFetch(`/api/orders/${encodeURIComponent(orderId)}/review`); const data = await readResponse(response, 'Could not load order details.'); setSelectedOrder(data); }
     catch { setSelectedOrder(null); setPageError('Could not load this order review from the backend.'); }
     finally { setDetailLoading(false); }
   }
@@ -91,7 +168,7 @@ function App() {
     setDraft(''); setChatError(''); setNotice(''); setApprovalCandidate(null);
     addMessage({ role: 'user', text: message }); setChatBusy(true);
     try {
-      const response = await fetch(`${API}/api/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message, session_id: sessionId }) });
+      const response = await apiFetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message, session_id: sessionId }) });
       const data = await readResponse(response, 'The support agent is unavailable. Please retry or escalate.');
       setSessionId(data.session_id);
       const orderMatch = message.match(/\bORD-[A-Za-z0-9-]+\b/i);
@@ -116,7 +193,7 @@ function App() {
   async function toggleChaos() {
     setPageError(''); setNotice(''); setChaosBusy(true);
     try {
-      const response = await fetch(`${API}/api/chaos/state`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: !chaos }) });
+      const response = await apiFetch('/api/chaos/state', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: !chaos }) });
       const data = await readResponse(response, 'Could not change Chaos Mode.'); setChaos(Boolean(data.enabled)); setNotice(`Chaos Mode ${data.enabled ? 'enabled' : 'disabled'}.`);
     } catch (error) { setPageError(error.message || 'Could not change Chaos Mode.'); }
     finally { setChaosBusy(false); }
@@ -125,7 +202,7 @@ function App() {
   async function runChaos(orderId) {
     setPageError(''); setNotice(''); setChaosBusy(true);
     try {
-      const response = await fetch(`${API}/api/chaos/run`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ order_id: orderId }) });
+      const response = await apiFetch('/api/chaos/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ order_id: orderId }) });
       const result = await readResponse(response, 'Chaos scenario failed. Inspect recorded operation and escalate.');
       addMessage({ role: 'assistant', text: `${result.order_id}: ${result.status} after ${result.attempts} attempt(s). ${result.detail}`, status: result.status, error: result.status.includes('escalated') });
       setNotice(`Chaos scenario recorded: ${result.status}.`);
@@ -138,7 +215,7 @@ function App() {
   async function prepareApproval(orderId) {
     setApprovalBusy(true); setChatError(''); setPageError('');
     try {
-      const response = await fetch(`${API}/api/refund-actions`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ order_id: orderId }) });
+      const response = await apiFetch('/api/refund-actions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ order_id: orderId }) });
       const action = await readResponse(response, 'Could not prepare an approval request.');
       setPending(action); setApprovalCandidate(null);
       addMessage({ role: 'assistant', text: `Approval request prepared for ${action.order_id}: ${money(action.amount, action.currency)}. Confirm or cancel in the approval dialog.`, status: 'Waiting for explicit approval' });
@@ -151,7 +228,7 @@ function App() {
     if (!pending || approvalBusy) return;
     setApprovalBusy(true); setChatError('');
     try {
-      const response = await fetch(`${API}/api/refund-actions/${pending.action_id}/${decision}`, { method: 'POST' });
+      const response = await apiFetch(`/api/refund-actions/${pending.action_id}/${decision}`, { method: 'POST' });
       const result = await readResponse(response, 'Approval action failed. The refund was not confirmed.');
       const confirmed = decision === 'confirm'; setPending(null);
       addMessage({ role: 'assistant', text: confirmed ? `Refund confirmed and recorded for ${result.order_id}. Refund ID: ${result.refund_id}.` : `Approval cancelled for ${result.order_id}. No refund was recorded.`, status: confirmed ? 'Refund recorded' : 'Approval cancelled' });
@@ -168,11 +245,14 @@ function App() {
     setMessages([{ id: crypto.randomUUID(), role: 'assistant', text: 'New conversation. Ask a policy question or provide an order ID to check its status or refund eligibility.', citations: [], status: 'Ready' }]);
   }
 
+  const healthTone = health === 'connected' ? 'online' : health === 'unavailable' ? 'offline' : 'checking';
+  const healthLabel = health === 'connected' ? 'Backend connected' : health === 'unavailable' ? 'Backend unavailable' : 'Checking backend…';
+
   return <main className="app-shell">
-    <aside className={`sidebar ${mobileNavOpen ? 'menu-open' : ''}`}><div className="sidebar-brand-row"><a className="brand wordmark" href="#top"><b>OpsLedger</b></a><button className="mobile-menu" aria-expanded={mobileNavOpen} onClick={() => setMobileNavOpen((open) => !open)}>{mobileNavOpen ? 'Close' : 'Menu'}</button></div><p className="nav-label">WORKSPACE</p><nav><a className="active" href="#top" onClick={() => setMobileNavOpen(false)}>Overview</a><a href="#support" onClick={() => setMobileNavOpen(false)}>AI Support</a><a href="#orders" onClick={() => setMobileNavOpen(false)}>Orders</a><a href="#refunds" onClick={() => setMobileNavOpen(false)}>Refunds</a></nav><div className="sidebar-bottom"><Status tone={health}>{health === 'online' ? 'Backend connected' : health === 'checking' ? 'Connecting…' : 'Backend offline'}</Status></div></aside>
+    <aside className={`sidebar ${mobileNavOpen ? 'menu-open' : ''}`}><div className="sidebar-brand-row"><a className="brand wordmark" href="#top"><b>OpsLedger</b></a><button className="mobile-menu" aria-expanded={mobileNavOpen} onClick={() => setMobileNavOpen((open) => !open)}>{mobileNavOpen ? 'Close' : 'Menu'}</button></div><p className="nav-label">WORKSPACE</p><nav><a className="active" href="#top" onClick={() => setMobileNavOpen(false)}>Overview</a><a href="#support" onClick={() => setMobileNavOpen(false)}>AI Support</a><a href="#orders" onClick={() => setMobileNavOpen(false)}>Orders</a><a href="#refunds" onClick={() => setMobileNavOpen(false)}>Refunds</a></nav><div className="sidebar-bottom"><Status tone={healthTone}>{healthLabel}</Status><button className="connection-retry" onClick={() => void checkHealth({ resetRetries: true })}>{health === 'checking' ? 'Check now' : 'Retry connection'}</button><small role="status">{healthMessage}</small></div></aside>
     <div className="page-content">
     <header className="topbar"><div><h1>AI Support</h1><p>Resolve customer queries using company policies and operational data.</p></div>
-      <div className="header-right"><Status tone={health}>{health === 'online' ? 'Connected' : health === 'checking' ? 'Connecting' : 'Backend offline'}</Status><button className="quiet-button" onClick={() => refreshTables().catch(() => {})} disabled={tablesLoading}>Refresh data</button></div>
+      <div className="header-right"><Status tone={healthTone}>{health === 'connected' ? 'Connected' : health === 'checking' ? 'Checking…' : 'Unavailable'}</Status><button className="quiet-button" onClick={() => void checkHealth({ resetRetries: true })}>{health === 'connected' ? 'Check connection' : 'Retry connection'}</button><button className="quiet-button" onClick={() => refreshTables().catch(() => {})} disabled={tablesLoading}>Refresh data</button></div>
     </header>
     {(pageError || notice) && <div className={`banner ${pageError ? 'banner-error' : 'banner-success'}`} role={pageError ? 'alert' : 'status'}>{pageError || notice}<button aria-label="Dismiss message" onClick={() => { setPageError(''); setNotice(''); }}>×</button></div>}
 
