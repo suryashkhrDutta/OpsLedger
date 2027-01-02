@@ -28,3 +28,5 @@ services:
         value: "20"
       - key: CHAT_SESSION_TTL_SECONDS
         value: "3600"
+      - key: AGENT_MAX_TOOL_ROUNDS
+        value: "4"

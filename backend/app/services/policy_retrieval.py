@@ -16,6 +16,28 @@ _STOP_WORDS = {
     "get", "how", "i", "if", "in", "include", "is", "it", "me", "my", "of", "on", "or", "our",
     "the", "this", "to", "we", "what", "when", "where", "which", "who", "will", "with",
 }
+_TERM_ALIASES = {
+    "refunds": "refund", "refunded": "refund", "refunding": "refund",
+    "reimburse": "refund", "reimbursement": "refund", "reimbursements": "refund",
+    "returns": "return", "returned": "return", "returning": "return",
+    "send": "return", "sent": "return", "sending": "return", "back": "return",
+    "long": "window", "time": "window", "timeframe": "window", "deadline": "window",
+    "inspect": "inspection", "inspected": "inspection", "inspecting": "inspection",
+    "arrive": "delivery", "arrived": "delivery", "arrival": "delivery", "ship": "shipment",
+    "shipped": "shipment", "shipping": "shipment", "deliver": "delivery", "delivered": "delivery",
+}
+
+
+def _terms(value: str) -> set[str]:
+    """Normalize common support wording without external NLP dependencies."""
+    normalized = re.sub(r"\bmoney\s+back\b", "refund", value, flags=re.IGNORECASE)
+    result = set()
+    for word in _TOKEN.findall(normalized):
+        word = word.lower()
+        if word in _STOP_WORDS or word in {"have", "item", "should", "after", "put", "get"}:
+            continue
+        result.add(_TERM_ALIASES.get(word, word))
+    return result
 
 
 @dataclass(frozen=True)
@@ -96,14 +118,14 @@ def load_policy_sections(directory: Path = KNOWLEDGE_BASE_DIR) -> list[PolicySec
 
 def retrieve_sections(query: str, *, limit: int = 8, directory: Path = KNOWLEDGE_BASE_DIR) -> list[PolicySection]:
     """Return the best matching policy sections, ranked by keyword overlap."""
-    terms = {word.lower() for word in _TOKEN.findall(query)} - _STOP_WORDS
+    terms = _terms(query)
     if not terms:
         return []
     minimum_score = 1 if len(terms) == 1 else 2
     scored: list[tuple[int, int, PolicySection]] = []
     for index, section in enumerate(load_policy_sections(directory)):
-        heading_terms = {word.lower() for word in _TOKEN.findall(section.heading)}
-        text_terms = {word.lower() for word in _TOKEN.findall(section.text)}
+        heading_terms = _terms(section.heading)
+        text_terms = _terms(section.text)
         score = 3 * len(terms & heading_terms) + len(terms & text_terms)
         if score >= minimum_score:
             scored.append((score, -index, section))
@@ -124,14 +146,14 @@ def _sentences(section: PolicySection) -> list[str]:
 
 
 def _relevant_statements(question: str, sections: list[PolicySection]) -> list[tuple[str, PolicySection]]:
-    terms = {word.lower() for word in _TOKEN.findall(question)} - _STOP_WORDS
+    terms = _terms(question)
     if not terms:
         return []
     ranked: list[tuple[int, str, PolicySection]] = []
     for section in sections:
-        heading_terms = {word.lower() for word in _TOKEN.findall(section.heading)}
+        heading_terms = _terms(section.heading)
         for sentence in _sentences(section):
-            sentence_terms = {word.lower() for word in _TOKEN.findall(sentence)} | heading_terms
+            sentence_terms = _terms(sentence) | heading_terms
             overlap = terms & sentence_terms
             # A statement must match a substantive query term, and multi-term
             # questions need at least two matching terms to avoid topic drift.
@@ -148,7 +170,7 @@ def _relevant_statements(question: str, sections: list[PolicySection]) -> list[t
     best = max(score for score, _, _ in ranked)
     selected = [(sentence, section) for score, sentence, section in ranked if score == best]
     covered = set().union(*(
-        {word.lower() for word in _TOKEN.findall(f"{section.heading} {sentence}")}
+        _terms(f"{section.heading} {sentence}")
         for sentence, section in selected
     ))
     if len(terms & covered) / len(terms) < 0.6:
@@ -157,14 +179,12 @@ def _relevant_statements(question: str, sections: list[PolicySection]) -> list[t
 
 
 def _evidence_covers_question(question: str, sections: list[PolicySection]) -> bool:
-    terms = {word.lower() for word in _TOKEN.findall(question)} - _STOP_WORDS
+    terms = _terms(question)
     if not terms:
         return False
     evidence_terms: set[str] = set()
     for section in sections:
-        evidence_terms.update(word.lower() for word in _TOKEN.findall(
-            f"{section.document_name} {section.heading} {section.text}"
-        ))
+        evidence_terms.update(_terms(f"{section.document_name} {section.heading} {section.text}"))
     return len(terms & evidence_terms) / len(terms) >= 0.6
 
 
@@ -208,7 +228,7 @@ def resolve_conflicts(
 
 
 def _infer_context(question: str) -> dict[str, str]:
-    words = {word.lower() for word in _TOKEN.findall(question)}
+    words = _terms(question)
     facts: dict[str, str] = {}
     if words & {"card", "credit", "debit"}:
         facts["payment_method"] = "card"

@@ -4,6 +4,7 @@ from uuid import uuid4
 from sqlalchemy.orm import Session
 
 from app.models import Order, PendingRefundAction
+from app.services.chaos import ORDER_TIMEOUT, chaos_mode_enabled, run_chaos_scenario
 from app.tools.operations import eligibility_engine, refund_executor
 from app.tools.schemas import EligibilityInput, RefundExecutionInput, RequestedAction
 
@@ -31,7 +32,7 @@ def confirm_refund_action(db: Session, action_id: str) -> PendingRefundAction:
     action = db.get(PendingRefundAction, action_id)
     if action is None:
         raise ValueError("Pending refund action not found")
-    if action.status == "confirmed":
+    if action.status in {"confirmed", "compensated_escalated", "failed_escalated"}:
         return action
     if action.status != "pending":
         raise ValueError(f"Pending refund action is {action.status}")
@@ -44,6 +45,13 @@ def confirm_refund_action(db: Session, action_id: str) -> PendingRefundAction:
         action.status = "rejected"
         db.commit()
         raise ValueError("Refund eligibility or balance changed; prepare a new action")
+    if action.order_id == ORDER_TIMEOUT and chaos_mode_enabled(db):
+        operation = run_chaos_scenario(db, action.order_id, approved_action_id=action.action_id)
+        action.status = operation.status
+        action.result_detail = operation.detail
+        db.commit()
+        db.refresh(action)
+        return action
     result = refund_executor(db, RefundExecutionInput(order_id=action.order_id,
         approved_amount=action.amount, idempotency_key=action.idempotency_key))
     if not result.success:

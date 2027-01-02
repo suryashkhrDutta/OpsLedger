@@ -79,6 +79,7 @@ class PendingRefundAction(Base):
     idempotency_key: Mapped[str] = mapped_column(String(100), nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
     refund_id: Mapped[str | None] = mapped_column(ForeignKey("refunds.refund_id"))
+    result_detail: Mapped[str | None] = mapped_column(String(500), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
@@ -87,6 +88,8 @@ class ChaosState(Base):
     __tablename__ = "chaos_state"
     id: Mapped[int] = mapped_column(primary_key=True, default=1)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    generation_503: Mapped[int] = mapped_column(nullable=False, default=0)
+    generation_timeout: Mapped[int] = mapped_column(nullable=False, default=0)
 
 
 class ChaosOperation(Base):
@@ -96,6 +99,7 @@ class ChaosOperation(Base):
     scenario: Mapped[str] = mapped_column(String(40), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     attempts: Mapped[int] = mapped_column(nullable=False, default=0)
+    generation: Mapped[int] = mapped_column(nullable=False, default=0)
     detail: Mapped[str] = mapped_column(String(500), nullable=False)
     previous_order_status: Mapped[str | None] = mapped_column(String(24), nullable=True)
     previous_shipment_status: Mapped[str | None] = mapped_column(String(24), nullable=True)

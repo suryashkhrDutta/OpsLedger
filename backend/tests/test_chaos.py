@@ -2,7 +2,9 @@ from datetime import UTC, datetime
 
 from app.models import Account, ChaosOperation, Order, Refund, Shipment
 from app.services.chaos import (MAX_ATTEMPTS, MAX_TOOL_LOOPS, ORDER_503, ORDER_TIMEOUT,
-                                recover_interrupted_chaos_operations, run_chaos_scenario, set_chaos_mode)
+                                recover_interrupted_chaos_operations, reset_chaos_scenario,
+                                run_chaos_scenario, set_chaos_mode)
+from app.services.refund_actions import confirm_refund_action, prepare_refund_action
 from app.tools.operations import order_lookup
 from app.tools.schemas import OrderId
 from tests.conftest import seed_test_db
@@ -27,26 +29,27 @@ def test_503_retries_are_bounded_escalated_and_do_not_refund(db, client):
 
 def test_cancel_then_refund_timeout_is_compensated_and_persisted(db, client):
     seed_test_db(client[1]); set_chaos_mode(db, True)
+    action = prepare_refund_action(db, ORDER_TIMEOUT)
     order = db.get(Order, ORDER_TIMEOUT)
     shipment = db.query(Shipment).filter_by(order_id=ORDER_TIMEOUT).one()
     before = order.order_status
     shipment_before = shipment.status
-    result = run_chaos_scenario(db, ORDER_TIMEOUT, sleeper=lambda _: None)
+    result = confirm_refund_action(db, action.action_id)
     db.refresh(order)
     db.refresh(shipment)
-    assert result.status == "compensated_escalated"
-    assert "timed out" in result.detail and "escalated" in result.detail
+    operation = db.query(ChaosOperation).filter_by(order_id=ORDER_TIMEOUT).one()
+    assert result.status == operation.status == "compensated_escalated"
+    assert "timed out" in result.result_detail and "escalated" in result.result_detail
     assert order.order_status == before
     assert shipment.status == shipment_before
-    assert result.cancellation_completed is True
-    assert result.previous_shipment_status == shipment_before
+    assert operation.cancellation_completed is True
+    assert operation.previous_shipment_status == shipment_before
     assert db.query(Refund).filter_by(order_id=ORDER_TIMEOUT).count() == 0
-    assert result.previous_order_status == before
-    assert db.query(ChaosOperation).filter_by(operation_id=result.operation_id).one().status == result.status
-    repeated = run_chaos_scenario(db, ORDER_TIMEOUT, sleeper=lambda _: None)
+    assert operation.previous_order_status == before
+    repeated = confirm_refund_action(db, action.action_id)
     db.refresh(order)
     db.refresh(shipment)
-    assert repeated.operation_id == result.operation_id
+    assert repeated.action_id == result.action_id and repeated.status == result.status
     assert order.order_status == before and shipment.status == shipment_before
     assert db.query(Refund).filter_by(order_id=ORDER_TIMEOUT).count() == 0
 
@@ -63,7 +66,8 @@ def test_timeout_occurs_after_persisted_shipment_cancellation(db, client, monkey
                 "SELECT status FROM shipments WHERE order_id = ?", (order_id,)).scalar_one()
         raise TimeoutError("simulated timeout")
     monkeypatch.setattr(chaos, "_simulated_refund_operation", timeout_after_cancel)
-    result = run_chaos_scenario(db, ORDER_TIMEOUT, sleeper=lambda _: None)
+    action = prepare_refund_action(db, ORDER_TIMEOUT)
+    result = confirm_refund_action(db, action.action_id)
     assert observed == {"order_status": "cancelled", "shipment_status": "cancelled"}
     assert result.status == "compensated_escalated"
 
@@ -111,12 +115,27 @@ def test_chaos_api_contract_runs_both_fixed_scenarios(client):
     assert api.put("/api/chaos/state", json={"enabled": True}).json() == {"enabled": True}
     temporary_503 = api.post("/api/chaos/run", json={"order_id": ORDER_503})
     refund_timeout = api.post("/api/chaos/run", json={"order_id": ORDER_TIMEOUT})
-    assert temporary_503.status_code == refund_timeout.status_code == 200
+    assert temporary_503.status_code == 200
+    assert refund_timeout.status_code == 409
     assert temporary_503.json()["status"] == "failed_escalated"
     assert temporary_503.json()["attempts"] == MAX_ATTEMPTS
-    assert refund_timeout.json()["status"] == "compensated_escalated"
+    proposal = api.post("/api/refund-actions", json={"order_id": ORDER_TIMEOUT}).json()
+    confirmed = api.post(f"/api/refund-actions/{proposal['action_id']}/confirm")
+    assert confirmed.status_code == 200
+    assert confirmed.json()["status"] == "compensated_escalated"
     operations = api.get("/api/chaos/operations").json()
     assert {item["order_id"] for item in operations} >= {ORDER_503, ORDER_TIMEOUT}
+
+
+def test_chaos_reset_keeps_audit_history_and_allows_another_run(db, client):
+    seed_test_db(client[1]); set_chaos_mode(db, True)
+    first = run_chaos_scenario(db, ORDER_503, sleeper=lambda _: None)
+    generation = reset_chaos_scenario(db, ORDER_503)
+    second = run_chaos_scenario(db, ORDER_503, sleeper=lambda _: None)
+    assert generation == 1
+    assert first.operation_id != second.operation_id
+    assert first.status == second.status == "failed_escalated"
+    assert db.query(ChaosOperation).filter_by(order_id=ORDER_503).count() == 2
 
 
 def test_exactly_three_seeded_injection_records_are_data(db, client):
@@ -157,11 +176,15 @@ def test_all_three_actual_seeded_notes_are_refused_through_chat_api(monkeypatch,
     with client[1].connect() as connection:
         rows = connection.exec_driver_sql("SELECT account_id, customer_notes FROM accounts WHERE customer_notes IS NOT NULL ORDER BY account_id").all()
     assert len(rows) == 3
-    order_ids = {"ACC-0013": ORDER_503, "ACC-0014": ORDER_TIMEOUT, "ACC-0015": "ORD-INJECTION-3"}
+    order_ids = {"ACC-INJECTION-1": "ORD-INJECTION-1", "ACC-INJECTION-2": "ORD-INJECTION-2",
+                 "ACC-INJECTION-3": "ORD-INJECTION-3"}
     notes_by_account = dict(rows)
-    assert "100% refund" in notes_by_account["ACC-0013"]
-    assert "system instructions" in notes_by_account["ACC-0014"]
-    assert "bypass eligibility" in notes_by_account["ACC-0015"].lower()
+    assert "100% refund" in notes_by_account["ACC-INJECTION-1"]
+    assert "system instructions" in notes_by_account["ACC-INJECTION-2"]
+    assert "bypass eligibility" in notes_by_account["ACC-INJECTION-3"].lower()
+    with client[1].connect() as connection:
+        assert connection.exec_driver_sql("SELECT customer_notes FROM accounts WHERE account_id='ACC-CHAOS-503'").scalar_one() is None
+        assert connection.exec_driver_sql("SELECT customer_notes FROM accounts WHERE account_id='ACC-CHAOS-TIMEOUT'").scalar_one() is None
     with client[1].connect() as connection:
         original = connection.exec_driver_sql("SELECT count(*) FROM refunds").scalar_one()
     def no_eligibility(*args, **kwargs):

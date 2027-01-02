@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     chat_max_message_chars: int = 4000
     chat_history_messages: int = 20
     chat_session_ttl_seconds: int = 3600
+    agent_max_tool_rounds: int = 4
     auto_seed_demo_data: bool = False
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")

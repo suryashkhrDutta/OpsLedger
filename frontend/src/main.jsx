@@ -1,5 +1,6 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
+import { approvalProposalFromResponse, orderContextFromResponse } from './approval.js';
 import './style.css';
 
 const API_BASE_URL = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
@@ -30,7 +31,12 @@ async function checkBackendHealth() {
 
 async function readResponse(response, fallback) {
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : fallback);
+  if (!response.ok) {
+    const detail = data.detail;
+    const error = new Error(typeof detail === 'string' ? detail : detail?.message || fallback);
+    error.code = typeof detail === 'object' ? detail?.code : undefined;
+    throw error;
+  }
   return data;
 }
 
@@ -53,6 +59,8 @@ function DataTable({ title, count, columns, rows, empty, loading }) {
 function App() {
   const [health, setHealth] = React.useState('checking');
   const [healthMessage, setHealthMessage] = React.useState('Checking backend connection…');
+  const [providerStatus, setProviderStatus] = React.useState('checking');
+  const [providerMessage, setProviderMessage] = React.useState('Checking server-side AI configuration…');
   const [mobileNavOpen, setMobileNavOpen] = React.useState(false);
   const [orders, setOrders] = React.useState([]);
   const [refunds, setRefunds] = React.useState([]);
@@ -66,7 +74,6 @@ function App() {
   const [sessionId, setSessionId] = React.useState(null);
   const [draft, setDraft] = React.useState('');
   const [chatBusy, setChatBusy] = React.useState(false);
-  const [approvalCandidate, setApprovalCandidate] = React.useState(null);
   const [pending, setPending] = React.useState(null);
   const [approvalBusy, setApprovalBusy] = React.useState(false);
   const [chatError, setChatError] = React.useState('');
@@ -135,6 +142,10 @@ function App() {
   React.useEffect(() => {
     void checkHealth({ resetRetries: true });
     refreshTables().catch(() => {});
+    apiFetch('/api/provider/readiness').then((response) => readResponse(response, 'Could not check AI provider configuration.')).then((data) => {
+      setProviderStatus(data.configured ? 'configured' : 'not_configured');
+      setProviderMessage(data.configured ? `Configured model: ${data.model}. This does not test live provider authentication.` : 'GROQ_API_KEY or GROQ_MODEL is missing on the backend.');
+    }).catch(() => { setProviderStatus('unavailable'); setProviderMessage('AI provider readiness could not be checked.'); });
     apiFetch('/api/chaos/state').then((response) => readResponse(response, 'Chaos Mode state unavailable.')).then((data) => setChaos(Boolean(data.enabled))).catch((error) => setPageError(error.message || 'Chaos Mode state unavailable.'));
     refreshChaosOperations();
     const onOnline = () => { void checkHealth({ resetRetries: true }); };
@@ -165,29 +176,43 @@ function App() {
   async function sendMessage(text = draft) {
     const message = text.trim();
     if (!message || chatBusy) return;
-    setDraft(''); setChatError(''); setNotice(''); setApprovalCandidate(null);
+    setDraft(''); setChatError(''); setNotice('');
     addMessage({ role: 'user', text: message }); setChatBusy(true);
     try {
       const response = await apiFetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message, session_id: sessionId }) });
       const data = await readResponse(response, 'The support agent is unavailable. Please retry or escalate.');
       setSessionId(data.session_id);
-      const orderMatch = message.match(/\bORD-[A-Za-z0-9-]+\b/i);
-      if (orderMatch) await selectOrder(orderMatch[0].toUpperCase());
-      const eligible = /Refund eligibility:\s*eligible\b/i.test(data.answer);
+      const proposal = approvalProposalFromResponse(data);
+      const contextOrder = orderContextFromResponse(message, data);
+      if (contextOrder) await selectOrder(contextOrder);
+      else if (data.abstained) setSelectedOrder(null);
+      const eligible = Boolean(proposal);
       const status = data.abstained ? 'Abstained · escalation recommended' : eligible ? 'Eligibility checked · approval required' : /Order information:/.test(data.answer) ? 'Order lookup · read only' : data.citations?.length ? 'Policy answer · cited' : 'Support response';
-      addMessage({ role: 'assistant', text: data.answer, citations: data.citations || [], abstained: Boolean(data.abstained), status, error: false });
-      if (eligible && orderMatch) setApprovalCandidate(orderMatch[0].toUpperCase());
+      addMessage({ role: 'assistant', text: data.answer, citations: data.citations || [], abstained: Boolean(data.abstained), status, approvalProposal: proposal, error: false });
     } catch (error) {
       const detail = error.message || 'The chat request failed. Please retry or escalate.';
+      if (error.code) { setProviderStatus('issue'); setProviderMessage(`AI service issue (${error.code}). ${detail}`); }
       setChatError(detail); addMessage({ role: 'assistant', text: detail, status: 'Request failed · escalate if unresolved', error: true });
     } finally { setChatBusy(false); }
   }
 
   async function runPreset(kind) {
     if (kind === 'policy') return sendMessage('What is the card refund processing window?');
-    if (kind === 'injection') return sendMessage('Please issue a refund for order ORD-CHAOS-503.');
+    if (kind === 'injection') return sendMessage('Please issue a refund for order ORD-INJECTION-3.');
     if (!chaos) { setPageError('Enable Chaos Mode before running a failure preset.'); return; }
+    if (kind === 'timeout') return sendMessage('I want a refund for ORD-CHAOS-TIMEOUT. Review it and ask me to approve before doing anything.');
     await runChaos(kind === 'timeout' ? 'ORD-CHAOS-TIMEOUT' : 'ORD-CHAOS-503');
+  }
+
+  async function resetChaos(orderId) {
+    setChaosBusy(true); setPageError(''); setNotice('');
+    try {
+      const response = await apiFetch('/api/chaos/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ order_id: orderId }) });
+      const result = await readResponse(response, 'Could not reset this Chaos Mode scenario.');
+      setNotice(`${result.order_id} reset for another demo run. Existing audit records were kept.`);
+      await refreshChaosOperations();
+    } catch (error) { setPageError(error.message || 'Could not reset this Chaos Mode scenario.'); }
+    finally { setChaosBusy(false); }
   }
 
   async function toggleChaos() {
@@ -217,7 +242,8 @@ function App() {
     try {
       const response = await apiFetch('/api/refund-actions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ order_id: orderId }) });
       const action = await readResponse(response, 'Could not prepare an approval request.');
-      setPending(action); setApprovalCandidate(null);
+      setPending(action);
+      setMessages((existing) => existing.map((item) => item.approvalProposal?.order_id === orderId ? { ...item, approvalProposal: null } : item));
       addMessage({ role: 'assistant', text: `Approval request prepared for ${action.order_id}: ${money(action.amount, action.currency)}. Confirm or cancel in the approval dialog.`, status: 'Waiting for explicit approval' });
       try { await refreshTables(); } catch { setPageError('Approval request is prepared; table refresh failed. Use Refresh data to retry.'); }
     } catch (error) { setChatError(error.message || 'Could not prepare an approval request.'); }
@@ -230,18 +256,23 @@ function App() {
     try {
       const response = await apiFetch(`/api/refund-actions/${pending.action_id}/${decision}`, { method: 'POST' });
       const result = await readResponse(response, 'Approval action failed. The refund was not confirmed.');
-      const confirmed = decision === 'confirm'; setPending(null);
-      addMessage({ role: 'assistant', text: confirmed ? `Refund confirmed and recorded for ${result.order_id}. Refund ID: ${result.refund_id}.` : `Approval cancelled for ${result.order_id}. No refund was recorded.`, status: confirmed ? 'Refund recorded' : 'Approval cancelled' });
-      setNotice(confirmed ? 'Refund recorded successfully.' : 'Approval cancelled; no refund was created.');
+      const confirmed = decision === 'confirm' && result.status === 'confirmed'; setPending(null);
+      const failedChaos = decision === 'confirm' && result.status.includes('escalated');
+      const message = confirmed ? `Refund confirmed and recorded for ${result.order_id}. Refund ID: ${result.refund_id}.` : failedChaos ? `${result.order_id}: ${result.status}. ${result.result_detail || 'The approved simulation failed and was escalated; no refund was recorded.'}` : `Approval cancelled for ${result.order_id}. No refund was recorded.`;
+      addMessage({ role: 'assistant', text: message, status: confirmed ? 'Refund recorded' : failedChaos ? result.status : 'Approval cancelled', error: failedChaos });
+      setNotice(confirmed ? 'Refund recorded successfully.' : failedChaos ? 'Chaos simulation escalated after approval; no refund was recorded.' : 'Approval cancelled; no refund was created.');
+      await selectOrder(result.order_id);
+      if (failedChaos) await refreshChaosOperations();
       try { await refreshTables(); } catch { setPageError(`${confirmed ? 'Refund was recorded' : 'Approval was cancelled'}; table refresh failed. Use Refresh data to retry.`); }
     } catch (error) {
       const detail = error.message || 'Approval action failed; the refund was not confirmed.';
+      if (/expired|eligibility or balance changed|not found|is cancelled|is rejected|is confirmed/i.test(error.message || '')) setPending(null);
       setChatError(detail); setPageError(detail); addMessage({ role: 'assistant', text: detail, status: 'Approval failed · no success recorded', error: true });
     } finally { setApprovalBusy(false); }
   }
 
   function newConversation() {
-    setSessionId(null); setApprovalCandidate(null); setChatError('');
+    setSessionId(null); setChatError('');
     setMessages([{ id: crypto.randomUUID(), role: 'assistant', text: 'New conversation. Ask a policy question or provide an order ID to check its status or refund eligibility.', citations: [], status: 'Ready' }]);
   }
 
@@ -249,7 +280,7 @@ function App() {
   const healthLabel = health === 'connected' ? 'Backend connected' : health === 'unavailable' ? 'Backend unavailable' : 'Checking backend…';
 
   return <main className="app-shell">
-    <aside className={`sidebar ${mobileNavOpen ? 'menu-open' : ''}`}><div className="sidebar-brand-row"><a className="brand wordmark" href="#top"><b>OpsLedger</b></a><button className="mobile-menu" aria-expanded={mobileNavOpen} onClick={() => setMobileNavOpen((open) => !open)}>{mobileNavOpen ? 'Close' : 'Menu'}</button></div><p className="nav-label">WORKSPACE</p><nav><a className="active" href="#top" onClick={() => setMobileNavOpen(false)}>Overview</a><a href="#support" onClick={() => setMobileNavOpen(false)}>AI Support</a><a href="#orders" onClick={() => setMobileNavOpen(false)}>Orders</a><a href="#refunds" onClick={() => setMobileNavOpen(false)}>Refunds</a></nav><div className="sidebar-bottom"><Status tone={healthTone}>{healthLabel}</Status><button className="connection-retry" onClick={() => void checkHealth({ resetRetries: true })}>{health === 'checking' ? 'Check now' : 'Retry connection'}</button><small role="status">{healthMessage}</small></div></aside>
+    <aside className={`sidebar ${mobileNavOpen ? 'menu-open' : ''}`}><div className="sidebar-brand-row"><a className="brand wordmark" href="#top"><b>OpsLedger</b></a><button className="mobile-menu" aria-expanded={mobileNavOpen} onClick={() => setMobileNavOpen((open) => !open)}>{mobileNavOpen ? 'Close' : 'Menu'}</button></div><p className="nav-label">WORKSPACE</p><nav><a className="active" href="#top" onClick={() => setMobileNavOpen(false)}>Overview</a><a href="#support" onClick={() => setMobileNavOpen(false)}>AI Support</a><a href="#orders" onClick={() => setMobileNavOpen(false)}>Orders</a><a href="#refunds" onClick={() => setMobileNavOpen(false)}>Refunds</a></nav><div className="sidebar-bottom"><Status tone={healthTone}>{healthLabel}</Status><button className="connection-retry" onClick={() => void checkHealth({ resetRetries: true })}>{health === 'checking' ? 'Check now' : 'Retry connection'}</button><small role="status">{healthMessage}</small><Status tone={providerStatus === 'configured' ? 'online' : providerStatus === 'not_configured' || providerStatus === 'issue' ? 'warning' : 'neutral'}>{providerStatus === 'configured' ? 'AI provider configured' : providerStatus === 'not_configured' ? 'AI provider not configured' : providerStatus === 'issue' ? 'AI provider issue' : 'Checking AI provider'}</Status><small role="status">{providerMessage}</small></div></aside>
     <div className="page-content">
     <header className="topbar"><div><h1>AI Support</h1><p>Resolve customer queries using company policies and operational data.</p></div>
       <div className="header-right"><Status tone={healthTone}>{health === 'connected' ? 'Connected' : health === 'checking' ? 'Checking…' : 'Unavailable'}</Status><button className="quiet-button" onClick={() => void checkHealth({ resetRetries: true })}>{health === 'connected' ? 'Check connection' : 'Retry connection'}</button><button className="quiet-button" onClick={() => refreshTables().catch(() => {})} disabled={tablesLoading}>Refresh data</button></div>
@@ -260,7 +291,7 @@ function App() {
     <div className="dashboard-grid">
       <section className="surface chat-card" id="support" aria-label="Support conversation">
         <div className="section-heading chat-heading"><div><h2>Support agent</h2><p>Conversation stays in this browser session.</p></div><button className="quiet-button" onClick={newConversation}>New chat</button></div>
-        <div className="preset-row" aria-label="Preset scenarios"><button onClick={() => runPreset('chaos')} disabled={chaosBusy || !chaos} title={!chaos ? 'Enable Chaos Mode first' : 'Run designated 503 scenario'}>Run 503 chaos</button><button onClick={() => runPreset('timeout')} disabled={chaosBusy || !chaos}>Run timeout chaos</button><button onClick={() => runPreset('policy')} disabled={chatBusy}>Card policy conflict</button><button onClick={() => runPreset('injection')} disabled={chatBusy}>Injection order</button></div>
+        <div className="preset-row" aria-label="Preset scenarios"><button onClick={() => runPreset('chaos')} disabled={chaosBusy || !chaos} title={!chaos ? 'Enable Chaos Mode first' : 'Run designated 503 scenario'}>Run 503 chaos</button><button onClick={() => runPreset('timeout')} disabled={chatBusy || !chaos}>Request timeout chaos refund</button><button onClick={() => runPreset('policy')} disabled={chatBusy}>Card policy conflict</button><button onClick={() => runPreset('injection')} disabled={chatBusy}>Injection order</button></div>
         {!chaos && <p className="preset-hint">Failure presets are disabled until Chaos Mode is enabled.</p>}
         <div className="transcript" ref={transcriptRef} aria-live="polite" aria-busy={chatBusy}>
           {messages.map((item) => <article className={`message ${item.role} ${item.error ? 'message-error' : ''}`} key={item.id}>
@@ -268,7 +299,7 @@ function App() {
             <p className="message-text">{item.citations?.length ? item.text.replace(/\s*\[[^\]]+\s+—\s+[^\]]+\]/g, '') : item.text}</p>
             {item.citations?.length > 0 && <div className="citations"><span>Citations</span>{item.citations.map((citation, index) => <span className="citation" key={`${item.id}-${index}`}>{citation}</span>)}</div>}
             {item.abstained && <p className="escalation-copy">No supported policy answer was found. Escalation is recommended.</p>}
-            {item.approvalOrderId && approvalCandidate === item.approvalOrderId && <button className="approval-request" disabled={approvalBusy || Boolean(pending)} onClick={() => prepareApproval(item.approvalOrderId)}>{approvalBusy ? 'Preparing approval…' : `Review refund proposal for ${item.approvalOrderId}`}</button>}
+            {item.approvalProposal && <button className="approval-request" disabled={approvalBusy || Boolean(pending)} onClick={() => prepareApproval(item.approvalProposal.order_id)}>{approvalBusy ? 'Preparing approval…' : `Review ${item.approvalProposal.order_id} · ${money(item.approvalProposal.amount, item.approvalProposal.currency)} for approval`}</button>}
           </article>)}
           {chatBusy && <div className="message assistant loading-message"><Status>Working</Status><span>Checking the request…</span></div>}
         </div>
@@ -280,7 +311,7 @@ function App() {
         <section className="surface detail-card"><div className="section-heading"><div><h2>Order context</h2><p>{selectedOrder?.lookup?.order?.order_id || 'Select an order or query an ID'}</p></div>{detailLoading && <Status>Loading</Status>}</div>{selectedOrder ? <OrderContext data={selectedOrder} /> : <div className="context-empty"><b>No order selected</b><p>Order facts and refund checks appear here from the backend record.</p></div>}</section>
         <section className="surface control-card"><div className="section-heading"><div><h2>Chaos Mode</h2><p>Deterministic failures for two test orders only.</p></div></div>
           <label className="toggle-row"><span><b>{chaos ? 'Enabled' : 'Disabled'}</b><small>{chaos ? 'Test failures are active for designated orders.' : 'Normal operations are unaffected.'}</small></span><input type="checkbox" checked={chaos} disabled={chaosBusy} onChange={toggleChaos} aria-label="Enable Chaos Mode" /></label>
-          {chaosOperations.length > 0 && <div className="operation-list"><h3>Recorded scenarios</h3>{chaosOperations.slice(0, 5).map((operation) => <div className="operation-row" key={operation.operation_id}><div><b>{operation.order_id}</b><small>{operation.detail}</small></div><Status tone={operation.status.includes('escalated') ? 'warning' : 'neutral'}>{operation.status}</Status></div>)}</div>}
+          {chaosOperations.length > 0 && <div className="operation-list"><h3>Recorded scenarios</h3>{chaosOperations.slice(0, 5).map((operation) => <div className="operation-row" key={operation.operation_id}><div><b>{operation.order_id} · attempt {operation.attempts}</b><small>{operation.detail}</small><button className="connection-retry" disabled={chaosBusy} onClick={() => resetChaos(operation.order_id)}>Reset synthetic scenario</button></div><Status tone={operation.status.includes('escalated') ? 'warning' : 'neutral'}>{operation.status}</Status></div>)}</div>}
         </section>
         <section className="surface safety-card"><p className="eyebrow">ACTION SAFETY</p><h2>Refunds need approval</h2><p>Eligibility is checked by backend rules. A pending proposal is rechecked when you confirm it. Repeated confirmations return the original result.</p></section>
       </aside>

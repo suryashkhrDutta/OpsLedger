@@ -18,6 +18,19 @@ def test_retrieves_relevant_policy_sections():
     assert sections[0].effective_date == date(2026, 1, 1)
 
 
+def test_paraphrased_return_window_question_retrieves_return_eligibility():
+    answer = answer_policy_question("How long do I have to send an item back?")
+    assert answer.abstained is False
+    assert any(section.document_name == "Return Eligibility" for section in answer.sections)
+    assert all(citation_for(section) in answer.answer for section in answer.sections)
+
+
+def test_paraphrased_money_back_question_retrieves_card_refund_timing():
+    answer = answer_policy_question("How long does a card take to put money back?")
+    assert answer.abstained is False
+    assert any(section.document_name == "Refund Processing" for section in answer.sections)
+
+
 def test_citation_format_includes_document_and_heading():
     section = retrieve_sections("refund destination")[0]
     assert citation_for(section) == "[Refund Policy — Refund destination]"

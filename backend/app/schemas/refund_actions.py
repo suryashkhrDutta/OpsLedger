@@ -18,6 +18,7 @@ class RefundActionOut(BaseModel):
     status: str
     expires_at: datetime
     refund_id: str | None = None
+    result_detail: str | None = None
 
 
 class RefundActionDecision(BaseModel):

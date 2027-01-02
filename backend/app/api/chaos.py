@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import ChaosOperation
-from app.services.chaos import chaos_mode_enabled, run_chaos_scenario, set_chaos_mode
+from app.services.chaos import chaos_mode_enabled, reset_chaos_scenario, run_chaos_scenario, set_chaos_mode
 
 router = APIRouter(prefix="/api/chaos", tags=["chaos mode"])
 
@@ -37,8 +37,18 @@ def run(request: ChaosRun, db: Session = Depends(get_db)):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@router.post("/reset")
+def reset(request: ChaosRun, db: Session = Depends(get_db)):
+    try:
+        generation = reset_chaos_scenario(db, request.order_id)
+        return {"order_id": request.order_id, "generation": generation,
+                "detail": "Synthetic scenario reset. Previous operation records remain available for audit."}
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.get("/operations")
 def operations(db: Session = Depends(get_db)):
     return [{"operation_id": op.operation_id, "order_id": op.order_id, "scenario": op.scenario,
-             "status": op.status, "attempts": op.attempts, "detail": op.detail}
+             "generation": op.generation, "status": op.status, "attempts": op.attempts, "detail": op.detail}
             for op in db.query(ChaosOperation).order_by(ChaosOperation.created_at.desc()).limit(100)]

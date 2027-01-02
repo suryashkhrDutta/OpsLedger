@@ -9,6 +9,7 @@ from app.api.policies import router as policies_router
 from app.api.refunds import router as refunds_router
 from app.api.refund_actions import router as refund_actions_router
 from app.api.chaos import router as chaos_router
+from app.api.provider import router as provider_router
 from app.config import settings
 from app.database import init_db
 from app.database import SessionLocal
@@ -47,6 +48,7 @@ app.include_router(policies_router)
 app.include_router(chat_router)
 app.include_router(refund_actions_router)
 app.include_router(chaos_router)
+app.include_router(provider_router)
 
 
 @app.get("/health", tags=["health"])

@@ -68,3 +68,38 @@ def test_order_review_matches_table_lookup_and_eligibility_for_20260030(client):
     assert data["lookup"]["shipment"]["return_delivered_at"] is None
     assert data["eligibility"]["remaining_refundable"] == "109.00"
     assert data["eligibility"]["eligible"] is False
+
+
+def test_chat_returns_structured_human_approval_proposal_only_when_eligible(client, monkeypatch):
+    from app.services.chat import ChatService
+    import app.api.chat as chat_api
+    class NoCall:
+        def complete(self, _messages):
+            raise AssertionError("deterministic order eligibility should not call the policy model")
+    monkeypatch.setattr(chat_api, "chat_service", ChatService(NoCall()))
+    seed_test_db(client[1])
+    api = client[0]
+    eligible = api.post("/api/chat", json={"message": "Can I get a refund for ORD-20260009?"})
+    assert eligible.status_code == 200
+    payload = eligible.json()
+    assert payload["approval_required"] is True
+    assert payload["approval_proposal"] == {
+        "order_id": "ORD-20260009", "amount": "129.50", "currency": "USD",
+        "reason": "Backend eligibility check passed; explicit user confirmation is required.",
+    }
+    assert len([row for row in api.get("/api/refunds").json() if row["order_id"] == "ORD-20260009"]) == 0
+
+    ineligible = api.post("/api/chat", json={"message": "Can I get a refund for ORD-20260030?"})
+    assert ineligible.status_code == 200
+    assert ineligible.json()["approval_required"] is False
+    assert ineligible.json()["approval_proposal"] is None
+
+
+def test_provider_readiness_never_exposes_credentials(client, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "groq_api_key", "do-not-return-this-secret")
+    monkeypatch.setattr(settings, "groq_model", "configured-model")
+    response = client[0].get("/api/provider/readiness")
+    assert response.status_code == 200
+    assert response.json() == {"configured": True, "status": "configured", "model": "configured-model"}
+    assert "do-not-return-this-secret" not in response.text

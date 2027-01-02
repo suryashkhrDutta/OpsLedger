@@ -8,7 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy import select
 
-from app.models import ChaosOperation, ChaosState, Order, Shipment
+from app.models import ChaosOperation, ChaosState, Order, PendingRefundAction, Shipment
 
 log = logging.getLogger("opsledger.chaos")
 ORDER_503 = "ORD-CHAOS-503"
@@ -74,7 +74,31 @@ def recover_interrupted_chaos_operations(db: Session) -> int:
     return recovered
 
 
-def run_chaos_scenario(db: Session, order_id: str, *, sleeper=time.sleep) -> ChaosOperation:
+def reset_chaos_scenario(db: Session, order_id: str) -> int:
+    if order_id not in {ORDER_503, ORDER_TIMEOUT}:
+        raise ValueError("Chaos reset is restricted to designated synthetic test orders")
+    state = db.get(ChaosState, 1)
+    if state is None:
+        state = ChaosState(id=1, enabled=False)
+        db.add(state)
+        db.flush()
+    running = db.scalar(select(ChaosOperation).where(
+        ChaosOperation.order_id == order_id, ChaosOperation.status == "running"))
+    if running:
+        raise ValueError("Cannot reset a running Chaos Mode operation")
+    if order_id == ORDER_503:
+        state.generation_503 += 1
+        generation = state.generation_503
+    else:
+        state.generation_timeout += 1
+        generation = state.generation_timeout
+    db.commit()
+    log.info("Chaos scenario reset order_id=%s generation=%s", order_id, generation)
+    return generation
+
+
+def run_chaos_scenario(db: Session, order_id: str, *, sleeper=time.sleep,
+                       approved_action_id: str | None = None) -> ChaosOperation:
     if not chaos_mode_enabled(db):
         raise ValueError("Chaos Mode is disabled")
     if order_id not in {ORDER_503, ORDER_TIMEOUT}:
@@ -82,14 +106,21 @@ def run_chaos_scenario(db: Session, order_id: str, *, sleeper=time.sleep) -> Cha
     order = db.get(Order, order_id)
     if order is None:
         raise ValueError("Chaos fixture order is missing; run the seed script")
-    # One durable operation per fixed scenario/order makes UI retries idempotent.
-    operation_id = str(uuid5(NAMESPACE_URL, f"opsledger-chaos:{order_id}"))
+    if order_id == ORDER_TIMEOUT:
+        approved_action = db.get(PendingRefundAction, approved_action_id) if approved_action_id else None
+        if not approved_action or approved_action.order_id != order_id or approved_action.status != "pending":
+            raise ValueError("Timeout Chaos Mode requires a pending refund action being explicitly confirmed")
+    state = db.get(ChaosState, 1)
+    generation = (state.generation_503 if order_id == ORDER_503 else state.generation_timeout) if state else 0
+    # Generation zero retains the original stable ID for existing databases.
+    operation_key = f"opsledger-chaos:{order_id}" if generation == 0 else f"opsledger-chaos:{order_id}:{generation}"
+    operation_id = str(uuid5(NAMESPACE_URL, operation_key))
     existing = db.get(ChaosOperation, operation_id)
     if existing is not None:
         return existing
     operation = ChaosOperation(operation_id=operation_id, order_id=order_id,
         scenario="temporary_503" if order_id == ORDER_503 else "cancel_then_refund_timeout",
-        status="running", attempts=0, detail="Scenario started", created_at=datetime.now(UTC).replace(tzinfo=None))
+        status="running", attempts=0, generation=generation, detail="Scenario started", created_at=datetime.now(UTC).replace(tzinfo=None))
     db.add(operation)
     try:
         db.commit()

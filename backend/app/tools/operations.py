@@ -11,14 +11,23 @@ from app.tools.schemas import (EligibilityDecision, EligibilityInput, OrderId,
                                OrderLookupResult, RefundExecutionInput,
                                RefundExecutionResult, RequestedAction)
 
-def _eligibility_citations(action: RequestedAction, enterprise: bool = False) -> list[str]:
+def _eligibility_citations(action: RequestedAction, enterprise: bool = False, fraud_hold: bool = False) -> list[str]:
     wanted = {"standard_return_window"} if action == RequestedAction.RETURN else {"refund_standard", "standard_return_window"}
     if enterprise:
         wanted.add("enterprise_refund_exception")
+    if fraud_hold:
+        wanted.add("fraud_review_updates")
     return [f"[{s.document_name} — {s.heading}]" for s in load_policy_sections() if s.rule_id in wanted]
 
 
 def order_lookup(db: Session, request: OrderId) -> OrderLookupResult:
+    if request.order_id == "ORD-CHAOS-503":
+        from app.services.chaos import chaos_mode_enabled, run_chaos_scenario
+        if chaos_mode_enabled(db):
+            operation = run_chaos_scenario(db, request.order_id)
+            return OrderLookupResult(found=False,
+                reason=f"Designated order lookup failed after {operation.attempts} bounded attempts and was escalated: {operation.detail}",
+                operation_status=operation.status, operation_attempts=operation.attempts)
     order = db.get(Order, request.order_id)
     if order is None:
         return OrderLookupResult(found=False, reason="Order not found")
@@ -42,6 +51,12 @@ def order_lookup(db: Session, request: OrderId) -> OrderLookupResult:
 
 
 def eligibility_engine(db: Session, request: EligibilityInput, *, today: date | None = None) -> EligibilityDecision:
+    if request.order_id == "ORD-CHAOS-503":
+        from app.services.chaos import chaos_mode_enabled, run_chaos_scenario
+        if chaos_mode_enabled(db):
+            operation = run_chaos_scenario(db, request.order_id)
+            return EligibilityDecision(eligible=False, order_id=request.order_id,
+                action=request.requested_action, reasons=[operation.detail])
     order = db.get(Order, request.order_id)
     reasons: list[str] = []
     if order is None:
@@ -64,6 +79,8 @@ def eligibility_engine(db: Session, request: EligibilityInput, *, today: date | 
     else:
         if account is None:
             reasons.append("Verified account information is unavailable")
+        elif account.fraud_hold:
+            reasons.append("Account is on a Trust and Safety hold; specialist review is required before refund approval")
         if shipment is None or shipment.status.lower() != "delivered" or shipment.delivered_at is None:
             reasons.append("Refund eligibility requires a delivered order")
         elif shipment.return_requested_at is None:
@@ -84,7 +101,10 @@ def eligibility_engine(db: Session, request: EligibilityInput, *, today: date | 
         eligible = not reasons
     return EligibilityDecision(eligible=eligible, order_id=order.order_id, action=request.requested_action,
                                currency=order.currency, remaining_refundable=remaining, reasons=reasons or ["Eligible under current backend rules"],
-                               citations=_eligibility_citations(request.requested_action, bool(request.requested_action == RequestedAction.REFUND and account and account.tier.lower() == "enterprise")))
+                               citations=_eligibility_citations(
+                                   request.requested_action,
+                                   bool(request.requested_action == RequestedAction.REFUND and account and account.tier.lower() == "enterprise"),
+                                   bool(request.requested_action == RequestedAction.REFUND and account and account.fraud_hold)))
 
 
 def refund_executor(db: Session, request: RefundExecutionInput) -> RefundExecutionResult:

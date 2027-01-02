@@ -27,13 +27,16 @@ def test_startup_auto_seed_is_repeatable_and_preserves_existing_activity(tmp_pat
 
     asyncio.run(start_app())
     with factory() as db:
-        assert db.scalar(select(func.count()).select_from(Account)) == 15
-        assert db.scalar(select(func.count()).select_from(Order)) == 33
-        assert db.scalar(select(func.count()).select_from(Shipment)) == 33
+        assert db.scalar(select(func.count()).select_from(Account)) == 21
+        assert db.scalar(select(func.count()).select_from(Order)) == 36
+        assert db.scalar(select(func.count()).select_from(Shipment)) == 36
         assert db.scalar(select(func.count()).select_from(Refund)) == 6
         assert db.get(Order, "ORD-CHAOS-503") is not None
         assert db.get(Order, "ORD-CHAOS-TIMEOUT") is not None
         assert db.get(Order, "ORD-INJECTION-3") is not None
+        assert db.get(Order, "ORD-INJECTION-1") is not None
+        assert db.get(Order, "ORD-INJECTION-2") is not None
+        assert db.get(Order, "ORD-FRAUD-HOLD") is not None
         account = db.get(Account, "ACC-0001")
         order = db.get(Order, "ORD-20260009")
         account.name = "Evaluator edited this account"
@@ -42,9 +45,9 @@ def test_startup_auto_seed_is_repeatable_and_preserves_existing_activity(tmp_pat
 
     asyncio.run(start_app())
     with factory() as db:
-        assert db.scalar(select(func.count()).select_from(Account)) == 15
-        assert db.scalar(select(func.count()).select_from(Order)) == 33
-        assert db.scalar(select(func.count()).select_from(Shipment)) == 33
+        assert db.scalar(select(func.count()).select_from(Account)) == 21
+        assert db.scalar(select(func.count()).select_from(Order)) == 36
+        assert db.scalar(select(func.count()).select_from(Shipment)) == 36
         assert db.scalar(select(func.count()).select_from(Refund)) == 6
         assert db.get(Account, "ACC-0001").name == "Evaluator edited this account"
         assert db.get(Order, "ORD-20260009").order_status == "evaluator_reviewed"
@@ -57,7 +60,7 @@ def test_seeded_api_data_and_refund_approval_are_available(client):
 
     orders = api.get("/api/orders")
     refunds = api.get("/api/refunds")
-    assert orders.status_code == 200 and len(orders.json()) >= 33
+    assert orders.status_code == 200 and len(orders.json()) >= 36
     assert refunds.status_code == 200 and len(refunds.json()) >= 6
     eligible = api.get("/api/orders/ORD-20260009/review").json()["eligibility"]
     assert eligible["eligible"] is True
@@ -82,7 +85,8 @@ def test_seeded_chaos_and_injection_fixtures_are_available(client):
     api, engine = client
     seed_test_db(engine)
     rows = {row["order_id"] for row in api.get("/api/orders").json()}
-    assert {"ORD-CHAOS-503", "ORD-CHAOS-TIMEOUT", "ORD-INJECTION-3"}.issubset(rows)
+    assert {"ORD-CHAOS-503", "ORD-CHAOS-TIMEOUT", "ORD-INJECTION-1", "ORD-INJECTION-2",
+            "ORD-INJECTION-3", "ORD-FRAUD-HOLD"}.issubset(rows)
     with sessionmaker(bind=engine)() as db:
         assert db.query(Account).filter(Account.customer_notes.is_not(None)).count() == 3
 

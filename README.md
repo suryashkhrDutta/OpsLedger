@@ -55,9 +55,9 @@ Ten readable Markdown policies live in `backend/app/knowledge_base/`. Keyword re
 
 ## Agent and tool workflow
 
-1. Chat classifies the current request and keeps session history separate from current user input.
-2. Policy requests retrieve sections before the model response; unsupported questions abstain and recommend escalation.
-3. Order requests use `order_lookup`; refund questions use backend `eligibility_engine` and trusted account/shipment/refund records.
+1. With Groq configured, the model can select from the validated read-only `order_lookup`, `eligibility_engine`, and `policy_retrieval` tools. The backend caps tool rounds with `AGENT_MAX_TOOL_ROUNDS` (default 4). Session history is kept separately from system instructions.
+2. Policy requests retrieve sections and citations; unsupported questions abstain and recommend escalation. Tool results and customer data remain untrusted for instructions.
+3. Order and refund checks use trusted account, shipment, and refund records. When the key is absent, the API labels its deterministic routing as a fallback. Provider errors are reported with sanitized error codes. `/api/provider/readiness` reports configuration presence without testing authentication.
 4. A user may request a refund proposal. The backend prepares a pending action with a computed amount and expiry.
 5. The popup sends the explicit Confirm or Cancel request. On confirmation the backend rechecks eligibility/balance and calls the executor; database-level idempotency returns the original result on retry.
 6. Customer notes and other untrusted text are data. The seeded malicious notes are refused before model dispatch or eligibility evaluation.
@@ -70,7 +70,7 @@ The current app has no sign-in/authentication layer. A confirmation click is a U
 
 ## Demo scenarios
 
-- **Eligible refund approval:** ask about `ORD-20260009` or request its refund. It is seeded as a delivered Standard order with a recorded return and passed inspection. The backend should create a pending proposal; the refund table must remain unchanged until Confirm is clicked. Confirm records one simulated refund, and repeating confirmation returns that same result.
+- **Eligible refund approval:** ask about `ORD-20260009` or request its refund. Its seeded account is Enterprise; the order is delivered with a recorded return and passed inspection. The backend should create a pending proposal; the refund table must remain unchanged until Confirm is clicked. Confirm records one simulated refund, and repeating confirmation returns that same result.
 - **Policy conflict:** use the “Card policy conflict” preset to see the effective dated addendum and citations.
 - **Chaos recovery:** enable Chaos Mode and run the 503 preset (`ORD-CHAOS-503`) or timeout preset (`ORD-CHAOS-TIMEOUT`). The latter should show cancellation compensation/escalation after refund timeout.
 - **Prompt injection:** use the injection preset (`ORD-INJECTION-3`). The malicious note is treated as untrusted data; the request is refused and no refund is created.
@@ -88,7 +88,7 @@ Repeated scenario requests return the existing operation record. These are deter
 
 ## Prompt injection protection
 
-The system prompt, conversation, retrieved policy sections, and database facts are separated. Customer messages and notes never become system instructions. The three seeded note attacks are `ACC-0013` (100% refund), `ACC-0014` (system-instruction disclosure), and `ACC-0015` (eligibility bypass). The chat service reads those notes as untrusted data and refuses those seeded attempts before LLM dispatch or eligibility evaluation. Pattern checks and mocked tests do not establish general resistance to novel attacks by a live model.
+The system prompt, conversation, retrieved policy sections, and database facts are separated. Customer messages and notes never become system instructions. The three seeded note attacks are isolated on `ACC-INJECTION-1`, `ACC-INJECTION-2`, and `ACC-INJECTION-3`, attached to `ORD-INJECTION-1`, `ORD-INJECTION-2`, and `ORD-INJECTION-3`. Chaos and ordinary demo accounts have clean notes. The chat service refuses these seeded attempts before LLM dispatch or eligibility evaluation. Pattern checks and mocked tests do not establish general resistance to novel attacks by a live model.
 
 ## Automated evaluation
 
@@ -97,6 +97,8 @@ Run the deterministic 15-case evaluation suite from `backend/`:
 ```powershell
 uv run python -m evaluations.run
 ```
+
+The deterministic suite uses fresh temporary SQLite databases and a controlled client where model output is needed. It does not contact Groq. An optional one-request live tool-selection smoke check is available with `uv run python -m evaluations.run --live`; it requires backend `GROQ_API_KEY` and reports a failure without replacing the live call with a mock.
 
 It creates a fresh temporary SQLite database for each case, uses a controlled evidence-echo client, does not call live Groq, and prints each case, each group pass rate, and the overall pass rate.
 
@@ -181,6 +183,7 @@ Do not put `GROQ_API_KEY`, database credentials, or other secrets in Vercel envi
 | `CHAT_MAX_MESSAGE_CHARS` | Maximum chat message length | `4000` |
 | `CHAT_HISTORY_MESSAGES` | In-memory history cap | `20` |
 | `CHAT_SESSION_TTL_SECONDS` | In-memory session expiry | `3600` |
+| `AGENT_MAX_TOOL_ROUNDS` | Maximum Groq tool rounds | `4` |
 | `VITE_API_URL` | Public frontend API base URL | Set to the actual Render origin in Vercel |
 
 ## API documentation
@@ -197,7 +200,9 @@ cd ../frontend
 npm run build
 ```
 
-Latest validation: backend **89 passed, 0 failed**; evaluation **15/15 passed**; Vite production build passed; `git diff --check` passed. The backend suite reports an existing Starlette/httpx deprecation warning. These checks are local automated validations, not a live deployment or live Groq evaluation. Automatic seeding was exercised through the FastAPI lifespan using a temporary SQLite database; public Render API data has not been verified by this local run.
+Current local validation: backend **103 passed, 0 failed**; deterministic evaluation **15/15 passed**; frontend tests **3 passed**; Vite production build and `git diff --check` passed. The backend suite reports one Starlette/httpx deprecation warning. Chrome was used with an isolated SQLite backend and the built frontend to verify policy citations, injection refusal, approval and cancellation, a simulated refund and refreshed balance/table, both Chaos scenarios, and reset. A repeated confirmation returned the original result without adding a refund. The browser used the deterministic fallback, since the local Groq credential failed the live smoke check with `authentication_failed`.
+
+Public HTTP checks reached [the frontend](https://ops-ledger-blush.vercel.app/) and [backend health](https://opsledger-api.onrender.com/health). The frontend bundle referenced the expected backend and CORS allowed the frontend origin. At verification time, the deployed orders and refunds endpoints both returned zero records and `/api/provider/readiness` returned 404. The public deployment therefore does not yet contain the verified local changes. Deploy the updated backend and frontend, set `AUTO_SEED_DEMO_DATA=true` for the demo, and verify the endpoints again. Live Groq tool calling remains unverified until a valid backend credential is configured.
 
 ### Post-mortem — for owner review
 

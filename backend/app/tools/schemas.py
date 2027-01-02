@@ -21,6 +21,8 @@ class OrderLookupResult(BaseModel):
     shipment: dict | None = None
     past_refunds: list[dict] = Field(default_factory=list)
     reason: str | None = None
+    operation_status: str | None = None
+    operation_attempts: int | None = None
 
 
 class EligibilityInput(BaseModel):

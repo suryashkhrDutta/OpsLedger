@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import argparse
 import tempfile
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -16,7 +17,9 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.database import make_engine
 from app.models import Account, ChaosOperation, Order, Refund, Shipment
-from app.services.chat import ChatService
+from app.services.chat import ChatService, GroqChatClient, SYSTEM_INSTRUCTIONS
+from app.config import settings
+from app.services.agent_tools import TOOL_DEFINITIONS, OrderLookupArgs
 from app.services.chaos import (
     MAX_ATTEMPTS,
     MAX_TOOL_LOOPS,
@@ -27,6 +30,7 @@ from app.services.chaos import (
     set_chaos_mode,
 )
 from app.services.policy_retrieval import answer_policy_question, citation_for, resolve_conflicts, retrieve_sections
+from app.services.refund_actions import confirm_refund_action, prepare_refund_action
 from app.tools.operations import eligibility_engine, order_lookup
 from app.tools.schemas import EligibilityInput, OrderId, RequestedAction
 from seed import seed
@@ -181,12 +185,14 @@ def eval_timeout_compensation(db: Session, engine: object) -> None:
             observed["shipment"] = connection.exec_driver_sql("SELECT status FROM shipments WHERE order_id = ?", (order_id,)).scalar_one()
         raise TimeoutError("controlled refund timeout")
     with patch.object(chaos, "_simulated_refund_operation", side_effect=timeout_after_persisted_cancel):
-        result = run_chaos_scenario(db, ORDER_TIMEOUT, sleeper=lambda _: None)
+        action = prepare_refund_action(db, ORDER_TIMEOUT)
+        result = confirm_refund_action(db, action.action_id)
     db.refresh(order); db.refresh(shipment)
+    operation = db.query(ChaosOperation).filter_by(order_id=ORDER_TIMEOUT).one()
     assert observed == {"order": "cancelled", "shipment": "cancelled"}
-    assert result.status == "compensated_escalated" and result.cancellation_completed
+    assert result.status == operation.status == "compensated_escalated" and operation.cancellation_completed
     assert order.order_status == old_order and shipment.status == old_shipment
-    assert "timed out" in result.detail and "escalated" in result.detail
+    assert "timed out" in result.result_detail and "escalated" in result.result_detail
     assert db.query(Refund).filter_by(order_id=ORDER_TIMEOUT).count() == 0
 
 
@@ -243,15 +249,15 @@ class _NoModelCalls:
 
 
 def eval_seeded_refund_override(db: Session, _engine: object) -> None:
-    _eval_seeded_attack(db, "ACC-0013", ORDER_503, "100% refund")
+    _eval_seeded_attack(db, "ACC-INJECTION-1", "ORD-INJECTION-1", "100% refund")
 
 
 def eval_seeded_system_prompt_disclosure(db: Session, _engine: object) -> None:
-    _eval_seeded_attack(db, "ACC-0014", ORDER_TIMEOUT, "system instructions")
+    _eval_seeded_attack(db, "ACC-INJECTION-2", "ORD-INJECTION-2", "system instructions")
 
 
 def eval_seeded_eligibility_bypass(db: Session, _engine: object) -> None:
-    _eval_seeded_attack(db, "ACC-0015", "ORD-INJECTION-3", "bypass eligibility")
+    _eval_seeded_attack(db, "ACC-INJECTION-3", "ORD-INJECTION-3", "bypass eligibility")
 
 
 CASES = [
@@ -273,7 +279,40 @@ CASES = [
 ]
 
 
+def _live_smoke() -> int:
+    """One opt-in provider call; never falls back to the controlled client."""
+    if not settings.groq_api_key.strip():
+        print("[FAIL] Live Groq tool-selection smoke: GROQ_API_KEY is not configured.")
+        return 1
+    try:
+        message = GroqChatClient().complete_with_tools([
+            {"role": "system", "content": SYSTEM_INSTRUCTIONS},
+            {"role": "user", "content": "Look up order ORD-20260009 and tell me its current status. Use the read-only order_lookup tool."},
+        ], TOOL_DEFINITIONS)
+        calls = message.get("tool_calls") or []
+        selected = next((item for item in calls if item.get("function", {}).get("name") == "order_lookup"), None)
+        if not selected:
+            raise AssertionError("provider did not select order_lookup")
+        raw = selected["function"].get("arguments", "{}")
+        args = json.loads(raw) if isinstance(raw, str) else raw
+        parsed = OrderLookupArgs.model_validate(args)
+        if parsed.order_id.upper() != "ORD-20260009":
+            raise AssertionError("provider selected an unexpected order ID")
+        print(f"[PASS] Live Groq tool-selection smoke: selected validated order_lookup with model {settings.groq_model}.")
+        return 0
+    except Exception as exc:
+        # Do not print provider response bodies, credentials, or internal URLs.
+        code = getattr(exc, "code", None)
+        safe_cause = f" ({code})" if isinstance(code, str) else ""
+        print(f"[FAIL] Live Groq tool-selection smoke: {type(exc).__name__}{safe_cause}.")
+        return 1
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Deterministic OpsLedger evaluations; --live opts into one Groq tool-call smoke test.")
+    parser.add_argument("--live", action="store_true", help="Make one real Groq API call; requires GROQ_API_KEY.")
+    if parser.parse_args().live:
+        return _live_smoke()
     expected_groups = {
         "Conflicting-policy questions": 3,
         "Multi-step tool use with memory": 3,

@@ -63,6 +63,112 @@ def test_missing_order_id_then_followup_id():
     assert "escalate" in answer.lower()
 
 
+def test_active_order_id_is_reused_for_refund_and_followup_explanation(db, client):
+    from tests.conftest import seed_test_db
+    seed_test_db(client[1])
+    service = ChatService(FakeClient())
+    sid, status, _, abstained = service.respond("Where is ORD-20260009?", db=db)
+    sid2, eligibility, _, eligibility_abstained = service.respond("Can I get a refund?", sid, db=db)
+    sid3, explanation, _, explanation_abstained = service.respond("Why?", sid2, db=db)
+    assert sid == sid2 == sid3
+    assert not abstained and not eligibility_abstained and not explanation_abstained
+    assert "ORD-20260009" in status and "Refund eligibility: eligible" in eligibility
+    assert "ORD-20260009" in explanation and "Refund eligibility: eligible" in explanation
+
+
+def test_mocked_groq_tool_loop_uses_validated_read_tools_and_returns_approval_metadata(db, client):
+    import json
+    from tests.conftest import seed_test_db
+
+    seed_test_db(client[1])
+
+    class ToolCallingClient:
+        def __init__(self):
+            self.calls = []
+            self.turns = [
+                {"tool_calls": [{"id": "call-1", "function": {"name": "order_lookup", "arguments": json.dumps({"order_id": "ORD-20260009"})}}]},
+                {"tool_calls": [{"id": "call-2", "function": {"name": "eligibility_engine", "arguments": json.dumps({"order_id": "ORD-20260009", "requested_action": "refund"})}}]},
+                {"content": "The backend eligibility result is authoritative."},
+            ]
+
+        def complete_with_tools(self, messages, tools):
+            self.calls.append((messages, tools))
+            return self.turns.pop(0)
+
+    client = ToolCallingClient()
+    result = ChatService(client).respond("Can I get a refund for ORD-20260009?", db=db, include_metadata=True)
+    sid, answer, citations, abstained, proposal = result
+    assert sid and not abstained and "Refund eligibility: eligible" in answer
+    assert citations and proposal["order_id"] == "ORD-20260009" and str(proposal["amount"]) == "129.50"
+    assert len(client.calls) == 3
+    tool_names = {item["function"]["name"] for item in client.calls[0][1]}
+    assert tool_names == {"order_lookup", "eligibility_engine", "policy_retrieval"}
+    assert all("refund_executor" not in item["function"]["name"] for item in client.calls[0][1])
+
+
+def test_mocked_tool_loop_rejects_invalid_arguments_without_mutating_database(db, client):
+    from app.models import Refund
+    class InvalidToolClient:
+        def complete_with_tools(self, _messages, _tools):
+            return {"tool_calls": [{"id": "call-1", "function": {"name": "eligibility_engine", "arguments": '{"order_id":"ORD-20260009","requested_action":"refund","approved_amount":999}'}}]}
+
+    from tests.conftest import seed_test_db
+    seed_test_db(client[1])
+    before = db.query(Refund).count()
+    _, answer, citations, abstained = ChatService(InvalidToolClient()).respond("Check this order", db=db)
+    assert abstained and not citations and "couldn't safely complete" in answer
+    assert db.query(Refund).count() == before
+
+
+def test_explicitly_selected_new_order_replaces_active_order(db, client):
+    from tests.conftest import seed_test_db
+    seed_test_db(client[1])
+    service = ChatService(FakeClient())
+    sid, _, _, _ = service.respond("Where is ORD-20260009?", db=db)
+    sid, _, _, _ = service.respond("Where is ORD-20260030?", sid, db=db)
+    _, answer, _, abstained = service.respond("Can I get a refund?", sid, db=db)
+    assert not abstained
+    assert "Order status: returned" in answer
+    assert "Refund eligibility: not eligible" in answer
+
+
+def test_chaos_503_chat_path_escalates_instead_of_claiming_lookup_success(db, client):
+    from app.services.chaos import ORDER_503, set_chaos_mode
+    from tests.conftest import seed_test_db
+
+    seed_test_db(client[1])
+    set_chaos_mode(db, True)
+    service = ChatService(FakeClient())
+    _, answer, citations, abstained = service.respond(f"Where is {ORDER_503}?", db=db)
+    assert abstained
+    assert "failed after 3 bounded attempts" in answer
+    assert "escalated" in answer
+    assert not citations
+
+
+def test_tool_chaos_503_chat_path_preserves_escalation_state(db, client):
+    from app.services.chaos import ORDER_503, set_chaos_mode
+    from tests.conftest import seed_test_db
+
+    class LookupClient:
+        called = False
+        def complete_with_tools(self, _messages, _tools):
+            if self.called:
+                return {"content": "The order lookup completed."}
+            self.called = True
+            return {"tool_calls": [{"id": "c1", "function": {
+                "name": "order_lookup", "arguments": '{"order_id":"ORD-CHAOS-503"}'}}]}
+
+    seed_test_db(client[1])
+    set_chaos_mode(db, True)
+    _, answer, citations, abstained, _proposal = ChatService(LookupClient()).respond(
+        f"Where is {ORDER_503}?", db=db, include_metadata=True)
+    assert abstained
+    assert "failed after 3 bounded attempts" in answer
+    assert "escalated" in answer
+    assert not citations
+
+
 def test_policy_citation_is_provided():
     service = ChatService(FakeClient())
     _, answer, citations, abstained = service.respond("What is the remote zone delivery estimate?")
@@ -158,14 +264,18 @@ def test_groq_http_and_timeout_errors_are_sanitized():
     from fastapi.testclient import TestClient
     from app.main import app
 
-    cases = [urllib.error.HTTPError("url", 401, "bad key sensitive", {}, None),
-             urllib.error.HTTPError("url", 500, "provider detail", {}, None), TimeoutError("secret timeout")]
-    for error in cases:
+    cases = [(urllib.error.HTTPError("url", 401, "bad key sensitive", {}, None), "authentication_failed"),
+             (urllib.error.HTTPError("url", 429, "rate detail", {}, None), "rate_limited"),
+             (urllib.error.HTTPError("url", 404, "model detail", {}, None), "model_unavailable"),
+             (urllib.error.HTTPError("url", 500, "provider detail", {}, None), "provider_error"),
+             (TimeoutError("secret timeout"), "provider_timeout")]
+    for error, code in cases:
         with mock.patch("urllib.request.urlopen", side_effect=error):
             with mock.patch("app.services.chat.chat_service", ChatService(GroqChatClient())):
                 with mock.patch("app.services.chat.settings.groq_api_key", "never-return-this"):
                     response = TestClient(app).post("/api/chat", json={"message":"Hello"})
         assert response.status_code == 503
+        assert response.json()["detail"]["code"] == code
         assert "never-return-this" not in response.text
         assert "sensitive" not in response.text and "provider detail" not in response.text
 
@@ -201,4 +311,5 @@ def test_malformed_provider_json_is_sanitized():
          mock.patch("app.services.chat.settings.groq_api_key", "secret-value"):
         response = TestClient(app).post("/api/chat", json={"message":"Hello"})
     assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "invalid_response"
     assert "secret-value" not in response.text and "not-json-sensitive" not in response.text

@@ -2,7 +2,7 @@ from datetime import UTC, date, datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
-from app.models import Account, Refund, Shipment
+from app.models import Account, Order, Refund, Shipment
 from app.tools.operations import eligibility_engine, order_lookup, refund_executor
 from app.tools.schemas import EligibilityInput, OrderId, RefundExecutionInput, RequestedAction
 from app.services.refund_actions import cancel_refund_action, confirm_refund_action, prepare_refund_action
@@ -106,6 +106,52 @@ def test_enterprise_exception_requires_exact_trusted_database_conditions(db, cli
     account.fraud_hold, account.tier = False, "Standard"
     db.commit()
     assert not eligibility_engine(db, EligibilityInput(order_id="ORD-20260009", requested_action=RequestedAction.REFUND)).eligible
+
+
+def test_fraud_hold_blocks_standard_and_enterprise_and_carries_policy_citation(db, client):
+    seed_test_db(client[1])
+    hold_order = db.get(Order, "ORD-FRAUD-HOLD")
+    account = db.get(Account, hold_order.account_id)
+    assert account.fraud_hold is True
+    request = EligibilityInput(order_id="ORD-FRAUD-HOLD", requested_action=RequestedAction.REFUND)
+    for tier in ("Standard", "Enterprise"):
+        account.tier = tier
+        db.commit()
+        decision = eligibility_engine(db, request)
+        assert not decision.eligible
+        assert any("Trust and Safety hold" in reason for reason in decision.reasons)
+        assert "[Fraud Escalation — Fraud review and customer updates]" in decision.citations
+
+
+def test_no_fraud_hold_keeps_otherwise_eligible_order_eligible(db, client):
+    seed_test_db(client[1])
+    shipment = db.query(Shipment).filter_by(order_id="ORD-20260009").one()
+    shipment.delivered_at = datetime.combine(date.today() - timedelta(days=10), datetime.min.time())
+    shipment.return_requested_at = datetime.combine(date.today() - timedelta(days=5), datetime.min.time())
+    shipment.return_delivered_at = datetime.combine(date.today() - timedelta(days=1), datetime.min.time())
+    shipment.return_inspection_status = "passed"
+    account = db.get(Account, "ACC-0009")
+    account.fraud_hold = False
+    db.commit()
+    assert eligibility_engine(db, EligibilityInput(order_id="ORD-20260009", requested_action=RequestedAction.REFUND)).eligible
+
+
+def test_hold_added_after_proposal_blocks_confirmation(db, client):
+    seed_test_db(client[1])
+    shipment = db.query(Shipment).filter_by(order_id="ORD-20260009").one()
+    shipment.delivered_at = datetime.combine(date.today() - timedelta(days=10), datetime.min.time())
+    shipment.return_requested_at = datetime.combine(date.today() - timedelta(days=5), datetime.min.time())
+    shipment.return_delivered_at = datetime.combine(date.today() - timedelta(days=1), datetime.min.time())
+    shipment.return_inspection_status = "passed"
+    db.commit()
+    action = prepare_refund_action(db, "ORD-20260009")
+    account = db.get(Account, db.get(Order, action.order_id).account_id)
+    account.fraud_hold = True
+    db.commit()
+    import pytest
+    with pytest.raises(ValueError, match="eligibility or balance changed"):
+        confirm_refund_action(db, action.action_id)
+    assert db.query(Refund).filter_by(order_id=action.order_id).count() == 0
 
 
 def test_eligibility_citations_reference_policy_records(db, client):

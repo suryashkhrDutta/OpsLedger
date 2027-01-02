@@ -53,8 +53,20 @@ def migrate_operational_fields(target_engine):
             connection.execute(text("ALTER TABLE shipments ADD COLUMN return_delivered_at DATETIME NULL"))
         if "return_inspection_status" not in shipment_columns:
             connection.execute(text("ALTER TABLE shipments ADD COLUMN return_inspection_status VARCHAR(16) NOT NULL DEFAULT 'pending'"))
+        if "pending_refund_actions" in tables:
+            action_columns = {column["name"] for column in inspector.get_columns("pending_refund_actions")}
+            if "result_detail" not in action_columns:
+                connection.execute(text("ALTER TABLE pending_refund_actions ADD COLUMN result_detail VARCHAR(500) NULL"))
+        if "chaos_state" in tables:
+            state_columns = {column["name"] for column in inspector.get_columns("chaos_state")}
+            if "generation_503" not in state_columns:
+                connection.execute(text("ALTER TABLE chaos_state ADD COLUMN generation_503 INTEGER NOT NULL DEFAULT 0"))
+            if "generation_timeout" not in state_columns:
+                connection.execute(text("ALTER TABLE chaos_state ADD COLUMN generation_timeout INTEGER NOT NULL DEFAULT 0"))
         if "chaos_operations" in tables:
             chaos_columns = {column["name"] for column in inspector.get_columns("chaos_operations")}
+            if "generation" not in chaos_columns:
+                connection.execute(text("ALTER TABLE chaos_operations ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"))
             if "previous_order_status" not in chaos_columns:
                 connection.execute(text("ALTER TABLE chaos_operations ADD COLUMN previous_order_status VARCHAR(24) NULL"))
             if "previous_shipment_status" not in chaos_columns:
